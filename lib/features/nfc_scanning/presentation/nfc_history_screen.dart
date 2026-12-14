@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/services/nfc/nfc.dart';
+import '../../../shared/widgets/app_snackbar.dart';
 import '../application/nfc_controller.dart';
 import '../application/nfc_history_provider.dart';
 import '../data/nfc_history_repository.dart';
@@ -200,9 +201,7 @@ class _NfcHistoryScreenState extends ConsumerState<NfcHistoryScreen> {
   Future<void> _copyPhone(String phone) async {
     await Clipboard.setData(ClipboardData(text: phone));
     if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Copied $phone')),
-      );
+      AppSnackBar.success(context, 'Copied $phone');
     }
   }
 
@@ -223,9 +222,7 @@ class _NfcHistoryScreenState extends ConsumerState<NfcHistoryScreen> {
         json: json,
       );
       if (mounted && saved) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Exported $fileName')),
-        );
+        AppSnackBar.success(context, 'Exported $fileName');
       }
     } catch (_) {
       if (mounted) {
@@ -250,9 +247,7 @@ class _NfcHistoryScreenState extends ConsumerState<NfcHistoryScreen> {
         json: true,
       );
       if (mounted && saved) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Saved nfc-history-backup.json')),
-        );
+        AppSnackBar.success(context, 'Saved nfc-history-backup.json');
       }
     } catch (_) {
       if (mounted) {
@@ -291,15 +286,17 @@ class _NfcHistoryScreenState extends ConsumerState<NfcHistoryScreen> {
       final entries = await _repository.list();
       if (mounted) {
         setState(() => _entries = entries);
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              added == 0
-                  ? 'All backup entries already exist in history.'
-                  : 'Restored $added history ${added == 1 ? 'entry' : 'entries'}.',
-            ),
-          ),
-        );
+        if (added == 0) {
+          AppSnackBar.info(
+            context,
+            'All backup entries already exist in history.',
+          );
+        } else {
+          AppSnackBar.success(
+            context,
+            'Restored $added history ${added == 1 ? 'entry' : 'entries'}.',
+          );
+        }
       }
     } catch (error) {
       if (mounted) {
@@ -789,10 +786,9 @@ class _HistoryDetail extends StatelessWidget {
                           ClipboardData(text: entry.customerPhone),
                         ),
                       );
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(
-                          content: Text('Copied ${entry.customerPhone}'),
-                        ),
+                      AppSnackBar.success(
+                        context,
+                        'Copied ${entry.customerPhone}',
                       );
                     },
                   ),

@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../app/providers.dart';
 import '../../../core/services/ble/ble_models.dart';
+import '../../../shared/widgets/app_snackbar.dart';
 import '../../../shared/widgets/page_frame.dart';
 import '../../../shared/widgets/text_input_dialog.dart';
 import '../../../shared/widgets/ui_components.dart';
@@ -242,11 +243,7 @@ class DeviceScreen extends ConsumerWidget {
                                 .join('\n');
                             await Clipboard.setData(ClipboardData(text: text));
                             if (context.mounted) {
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                const SnackBar(
-                                  content: Text('Copied GATT log'),
-                                ),
-                              );
+                              AppSnackBar.success(context, 'Copied GATT log');
                             }
                           },
                         ),

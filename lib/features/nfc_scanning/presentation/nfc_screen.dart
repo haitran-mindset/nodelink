@@ -9,6 +9,7 @@ import '../../../app/providers.dart';
 import '../../../core/services/nfc/nfc.dart';
 import '../../../shared/widgets/connection_visual.dart';
 import '../../../shared/widgets/app_select.dart';
+import '../../../shared/widgets/app_snackbar.dart';
 import '../../../shared/widgets/page_frame.dart';
 import '../../../shared/widgets/ui_components.dart';
 import '../application/nfc_controller.dart';
@@ -136,20 +137,15 @@ class _NfcScreenState extends ConsumerState<NfcScreen> {
         defaultName: scan.tag.type,
       );
       if (mounted && saved) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Saved card to history.')),
-        );
+        AppSnackBar.success(context, 'Saved card to history.');
       }
     } catch (error) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              error is FormatException
-                  ? error.message
-                  : 'Unable to save card to history. Try again.',
-            ),
-          ),
+        AppSnackBar.error(
+          context,
+          error is FormatException
+              ? error.message
+              : 'Unable to save card to history. Try again.',
         );
       }
     } finally {

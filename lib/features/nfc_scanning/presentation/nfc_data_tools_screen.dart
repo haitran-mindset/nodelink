@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 
 import '../../../core/services/nfc/nfc.dart';
 import '../../../shared/widgets/app_select.dart';
+import '../../../shared/widgets/app_snackbar.dart';
 import '../../../shared/widgets/page_frame.dart';
 import '../../../shared/widgets/ui_components.dart';
 import '../application/nfc_data_tools_controller.dart';
@@ -52,9 +53,7 @@ class _NfcDataToolsScreenState extends State<NfcDataToolsScreen> {
     final origin = box.localToGlobal(Offset.zero) & box.size;
     final savedName = await _controller.exportDump(save: save, origin: origin);
     if (mounted && savedName != null) {
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('Saved $savedName')));
+      AppSnackBar.success(context, 'Saved $savedName');
     }
   }
 
@@ -269,9 +268,7 @@ class _NfcDataToolsScreenState extends State<NfcDataToolsScreen> {
                         ),
                       );
                       if (context.mounted) {
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(content: Text('Copied to clipboard')),
-                        );
+                        AppSnackBar.success(context, 'Copied to clipboard');
                       }
                     },
                   ),

@@ -189,6 +189,18 @@ class AppTheme {
         surfaceTintColor: Colors.transparent,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
       ),
+      snackBarTheme: SnackBarThemeData(
+        behavior: SnackBarBehavior.floating,
+        elevation: 2,
+        backgroundColor: dark
+            ? const Color(0xFF22304A)
+            : const Color(0xFF1B2740),
+        contentTextStyle: text.bodyMedium?.copyWith(
+          color: const Color(0xFFEDF1FA),
+          fontWeight: FontWeight.w500,
+        ),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+      ),
     );
   }
 }

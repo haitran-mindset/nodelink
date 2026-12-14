@@ -4,6 +4,7 @@ import 'package:qr_flutter/qr_flutter.dart';
 
 import '../../../core/services/qr/qr_ndef_bridge.dart';
 import '../../../core/services/qr/qr_payload.dart';
+import '../../../shared/widgets/app_snackbar.dart';
 import '../../../shared/widgets/page_frame.dart';
 import '../../../shared/widgets/ui_components.dart';
 import '../../nfc_scanning/presentation/nfc_clone_screen.dart';
@@ -101,9 +102,13 @@ class _QrStudioScreenState extends State<QrStudioScreen> {
     }
   }
 
-  void _notice(String message) => ScaffoldMessenger.of(context)
-    ..hideCurrentSnackBar()
-    ..showSnackBar(SnackBar(content: Text(message)));
+  void _notice(String message, {bool isError = false}) {
+    if (isError) {
+      AppSnackBar.error(context, message);
+    } else {
+      AppSnackBar.success(context, message);
+    }
+  }
 
   void _openInNfc(String raw) {
     try {

@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../../app/providers.dart';
+import '../../../shared/widgets/app_snackbar.dart';
 import '../../../shared/widgets/page_frame.dart';
 import '../../../shared/widgets/text_input_dialog.dart';
 import '../../../shared/widgets/ui_components.dart';
@@ -13,10 +14,7 @@ class DevicesScreen extends ConsumerWidget {
 
   void _showError(BuildContext context, Object error) {
     if (!context.mounted) return;
-
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(error.toString())),
-    );
+    AppSnackBar.error(context, error.toString());
   }
 
   Future<void> _showDetails(BuildContext context, ManagedDevice device) {

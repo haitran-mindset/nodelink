@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 
 import '../../../../core/services/nfc/nfc.dart';
 import '../../../../core/services/qr/qr_ndef_bridge.dart';
+import '../../../../shared/widgets/app_snackbar.dart';
 import '../../../../shared/widgets/ui_components.dart';
 import '../../../qr_studio/presentation/qr_studio_screen.dart';
 import '../../application/nfc_controller.dart';
@@ -405,9 +406,7 @@ class _NdefRecordTile extends StatelessWidget {
                   onPressed: () async {
                     await Clipboard.setData(ClipboardData(text: copyValue));
                     if (context.mounted) {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(content: Text('Copied record content')),
-                      );
+                      AppSnackBar.success(context, 'Copied record content');
                     }
                   },
                 ),
