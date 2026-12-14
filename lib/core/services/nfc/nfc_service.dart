@@ -1,0 +1,657 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+import 'package:ndef_record/ndef_record.dart';
+import 'package:nfc_manager/nfc_manager.dart';
+
+import 'mifare_memory.dart';
+import 'ndef_codec.dart';
+import 'nfc_data_tools.dart';
+import 'nfc_models.dart';
+import 'nfc_tag_inspector.dart';
+import 'ultralight_memory.dart';
+
+class NfcService {
+  NfcService({
+    NfcManager? manager,
+    NfcTagInspector? inspectTag,
+    this.timeout = const Duration(seconds: 30),
+  }) : _injectedManager = manager,
+       _inspectTag = inspectTag ?? inspectNfcTag;
+
+  final NfcManager? _injectedManager;
+  final NfcTagInspector _inspectTag;
+  final Duration timeout;
+  Completer<NfcSessionResult>? _pending;
+
+  Future<NfcSessionResult> session({
+    NdefMessage? write,
+    MifareReadRequest? mifare,
+    bool formatIfNeeded = false,
+    bool verifyAfterWrite = false,
+  }) async {
+    if (_pending != null) {
+      throw const NfcReadException('An NFC session is already active.');
+    }
+    if (write != null && mifare != null) {
+      mifare.clear();
+      throw const NfcReadException(
+        'Choose either NDEF writing or memory reading.',
+      );
+    }
+
+    if (write != null && write.records.isEmpty) {
+      throw const NfcReadException('An NDEF message must contain a record.');
+    }
+
+    final writeMessage = write == null
+        ? null
+        : NdefMessage(
+            records: [
+              for (final record in write.records)
+                NdefRecord(
+                  typeNameFormat: record.typeNameFormat,
+                  type: Uint8List.fromList(record.type),
+                  identifier: Uint8List.fromList(record.identifier),
+                  payload: Uint8List.fromList(record.payload),
+                ),
+            ],
+          );
+    final manager = _injectedManager ?? NfcManager.instance;
+    final completion = Completer<NfcSessionResult>();
+    _pending = completion;
+    // Observe errors immediately so cancellation during availability checks is safe.
+    unawaited(
+      completion.future.then<void>(
+        (_) {},
+        onError: (Object _, StackTrace _) {},
+      ),
+    );
+    var started = false;
+    var reading = false;
+
+    try {
+      if (await manager.checkAvailability() != NfcAvailability.enabled) {
+        throw const NfcReadException(
+          'NFC is unavailable. Check device support and NFC settings.',
+        );
+      }
+      if (completion.isCompleted) return await completion.future;
+      started = true;
+      await manager.startSession(
+        pollingOptions: {NfcPollingOption.iso14443, NfcPollingOption.iso15693},
+        onSessionErrorIos: (error) {
+          if (!completion.isCompleted) {
+            completion.completeError(
+              NfcReadException('The NFC session ended: ${error.message}'),
+            );
+          }
+        },
+        onDiscovered: (tag) async {
+          if (reading || completion.isCompleted) return;
+          reading = true;
+          try {
+            final result = await _readTag(
+              tag,
+              write: writeMessage,
+              mifare: mifare,
+              formatIfNeeded: formatIfNeeded,
+              verifyAfterWrite: verifyAfterWrite,
+              cancelled: () => completion.isCompleted,
+            );
+            if (!completion.isCompleted) completion.complete(result);
+          } catch (error, stack) {
+            if (!completion.isCompleted) completion.completeError(error, stack);
+          } finally {
+            reading = false;
+          }
+        },
+      );
+      return await completion.future.timeout(
+        timeout,
+        onTimeout: () {
+          const error = NfcReadException(
+            'The NFC session timed out. Keep the tag close and try again.',
+          );
+          if (!completion.isCompleted) completion.completeError(error);
+          throw error;
+        },
+      );
+    } finally {
+      mifare?.clear();
+      try {
+        if (started) await manager.stopSession();
+      } finally {
+        _pending = null;
+      }
+    }
+  }
+
+  Future<NfcSessionResult> _readTag(
+    NfcTag tag, {
+    NdefMessage? write,
+    MifareReadRequest? mifare,
+    required bool formatIfNeeded,
+    required bool verifyAfterWrite,
+    required bool Function() cancelled,
+  }) async {
+    final snapshot = _inspectTag(tag);
+    final ndef = snapshot.ndef;
+
+    // Default reads adapt to the detected transport. Never run this on writes.
+    if (write == null && snapshot.mifare != null) {
+      var records = <NfcNdefRecord>[];
+      String? notice;
+      if (ndef != null) {
+        try {
+          final message = await ndef.read();
+          records = message?.records.map(NdefCodec.inspect).toList() ?? [];
+        } catch (_) {
+          if (cancelled()) {
+            throw const NfcReadException('The NFC session was cancelled.');
+          }
+          notice = 'NDEF could not be read. Available Classic memory is shown below.';
+        }
+      }
+      if (cancelled()) {
+        throw const NfcReadException('The NFC session was cancelled.');
+      }
+      NfcMemoryDump memory;
+      if (mifare != null) {
+        memory = await readMifareMemory(
+          snapshot.mifare!,
+          mifare,
+          cancelled: cancelled,
+        );
+      } else if (ndef != null) {
+        // NDEF-formatted MIFARE Classic tags use standard public MAD/NFC Forum
+        // Key A (A0A1A2A3A4A5 on sector 0, D3F7D3F7D3F7 on sectors 1+).
+        memory = await readMifareMemory(
+          snapshot.mifare!,
+          MifareReadRequest.ndefPublicKeys(),
+          cancelled: cancelled,
+        );
+        if (memory.blocksRead == 0 && !cancelled()) {
+          memory = await readMifareMemory(
+            snapshot.mifare!,
+            MifareReadRequest.factoryDefault(),
+            cancelled: cancelled,
+          );
+        }
+      } else {
+        memory = await readMifareMemory(
+          snapshot.mifare!,
+          MifareReadRequest.factoryDefault(),
+          cancelled: cancelled,
+        );
+      }
+      return NfcSessionResult(
+        tag: snapshot.info,
+        records: records,
+        memory: memory,
+        notice: notice == null
+            ? memory.notice
+            : [notice, if (memory.notice != null) memory.notice!].join(' '),
+      );
+    }
+
+    if (write == null && mifare != null && ndef == null) {
+      return NfcSessionResult(
+        tag: snapshot.info,
+        notice:
+            'MIFARE Classic memory access is unavailable on this phone or tag.',
+      );
+    }
+
+    if (ndef == null) {
+      if (write != null) {
+        if (formatIfNeeded && snapshot.ndefFormatable != null) {
+          if (cancelled()) {
+            throw const NfcReadException('The NFC session was cancelled.');
+          }
+          await snapshot.ndefFormatable!.format(write);
+          return NfcSessionResult(
+            tag: snapshot.info,
+            records: write.records.map(NdefCodec.inspect).toList(),
+            written: true,
+            formatted: true,
+            notice: 'Blank tag was formatted to NDEF and written.',
+          );
+        }
+        throw const NfcReadException(
+          'NDEF writing is unavailable for this tag. No data was written or formatted.',
+        );
+      }
+      return NfcSessionResult(
+        tag: snapshot.info,
+        notice:
+            'Tag detected. NDEF is not available on this phone for this tag.',
+      );
+    }
+
+    if (write != null) {
+      if (!ndef.isWritable) {
+        throw const NfcReadException('The tag is read-only.');
+      }
+      final message = write;
+      if (message.byteLength > ndef.maxSize) {
+        throw const NfcReadException('The tag does not have enough capacity.');
+      }
+      if (cancelled()) {
+        throw const NfcReadException('The NFC session was cancelled.');
+      }
+      await ndef.write(message: message);
+      var verified = false;
+      if (verifyAfterWrite) {
+        if (cancelled()) {
+          throw const NfcReadException('The NFC session was cancelled.');
+        }
+        final readBack = await ndef.read();
+        if (readBack == null ||
+            !listEquals(
+              NdefWireCodec.encode(readBack),
+              NdefWireCodec.encode(message),
+            )) {
+          throw const NfcReadException(
+            'Write verification failed. Re-tap the tag and try again.',
+          );
+        }
+        verified = true;
+      }
+      return NfcSessionResult(
+        tag: snapshot.info,
+        records: message.records.map(NdefCodec.inspect).toList(),
+        written: true,
+        verified: verified,
+      );
+    }
+
+    final message = await ndef.read();
+    if (message == null || message.records.isEmpty) {
+      return NfcSessionResult(
+        tag: snapshot.info,
+        notice: 'NDEF is available, but the tag contains no records.',
+      );
+    }
+    return NfcSessionResult(
+      tag: snapshot.info,
+      records: message.records.map(NdefCodec.inspect).toList(),
+    );
+  }
+
+  Future<void> cancel() async {
+    final pending = _pending;
+    if (pending != null && !pending.isCompleted) {
+      pending.completeError(
+        const NfcReadException('The NFC session was cancelled.'),
+      );
+    }
+  }
+
+  void _checkRejectedUid(NfcTagInfo info, Set<String> rejectUids) {
+    if (rejectUids.isEmpty) return;
+    final uid = (info.uid ?? '').trim().toUpperCase();
+    if (uid.isNotEmpty && rejectUids.contains(uid)) {
+      throw NfcReadException(
+        'Same card ($uid) detected. Remove the previous card and tap a different blank card.',
+      );
+    }
+  }
+
+  /// Writes an NDEF message to a tag with optional duplicate-UID protection
+  /// for multi-card batch copying.
+  Future<NfcSessionResult> writeNdefTag(
+    NdefMessage message, {
+    bool formatIfNeeded = false,
+    bool verifyAfterWrite = false,
+    Set<String> rejectUids = const {},
+  }) => _runCustomSession(
+    onTag: (snapshot, cancelled) async {
+      _checkRejectedUid(snapshot.info, rejectUids);
+      final ndef = snapshot.ndef;
+      if (ndef == null) {
+        if (formatIfNeeded && snapshot.ndefFormatable != null) {
+          if (cancelled()) {
+            throw const NfcReadException('The NFC session was cancelled.');
+          }
+          await snapshot.ndefFormatable!.format(message);
+          return NfcSessionResult(
+            tag: snapshot.info,
+            records: message.records.map(NdefCodec.inspect).toList(),
+            written: true,
+            formatted: true,
+            notice: 'Blank tag was formatted to NDEF and written.',
+          );
+        }
+        throw const NfcReadException(
+          'NDEF writing is unavailable for this tag. No data was written or formatted.',
+        );
+      }
+      if (!ndef.isWritable) {
+        throw const NfcReadException('The tag is read-only.');
+      }
+      if (message.byteLength > ndef.maxSize) {
+        throw const NfcReadException('The tag does not have enough capacity.');
+      }
+      if (cancelled()) {
+        throw const NfcReadException('The NFC session was cancelled.');
+      }
+      await ndef.write(message: message);
+      var verified = false;
+      if (verifyAfterWrite) {
+        if (cancelled()) {
+          throw const NfcReadException('The NFC session was cancelled.');
+        }
+        final readBack = await ndef.read();
+        if (readBack == null ||
+            !listEquals(
+              NdefWireCodec.encode(readBack),
+              NdefWireCodec.encode(message),
+            )) {
+          throw const NfcReadException(
+            'Write verification failed. Re-tap the tag and try again.',
+          );
+        }
+        verified = true;
+      }
+      return NfcSessionResult(
+        tag: snapshot.info,
+        records: message.records.map(NdefCodec.inspect).toList(),
+        written: true,
+        verified: verified,
+      );
+    },
+  );
+
+  /// Writes safe MIFARE Classic data blocks (never block 0 or sector trailers)
+  /// using caller-supplied authorized keys and verifies every block on read-back.
+  Future<NfcSessionResult> writeClassicBlocks(
+    Map<int, Uint8List> blocks, {
+    required MifareReadRequest keys,
+    bool verify = true,
+    Set<String> rejectUids = const {},
+  }) => _runCustomSession(
+    onTag: (snapshot, cancelled) async {
+      _checkRejectedUid(snapshot.info, rejectUids);
+      final classic = snapshot.mifare;
+      if (classic == null) {
+        keys.clear();
+        throw const NfcReadException(
+          'MIFARE Classic writing is unavailable on this phone or tag.',
+        );
+      }
+      final count = await writeMifareDataBlocks(
+        classic,
+        keys,
+        blocks,
+        cancelled: cancelled,
+        verify: verify,
+      );
+      return NfcSessionResult(
+        tag: snapshot.info,
+        written: true,
+        verified: verify,
+        notice: verify
+            ? 'Wrote and verified $count MIFARE Classic data blocks.'
+            : 'Wrote $count MIFARE Classic data blocks.',
+      );
+    },
+    onFinally: keys.clear,
+  );
+
+  /// Resets a MIFARE Classic tag back to factory blank (all data blocks 0x00
+  /// and NXP transport trailer FF..FF / FF 07 80 69 / FF..FF).
+  Future<NfcSessionResult> resetClassicToBlank({
+    MifareReadRequest? keys,
+  }) => _runCustomSession(
+    onTag: (snapshot, cancelled) async {
+      final classic = snapshot.mifare;
+      if (classic == null) {
+        keys?.clear();
+        throw const NfcReadException(
+          'MIFARE Classic reset is unavailable on this phone or tag.',
+        );
+      }
+      final result = await resetMifareClassicToBlank(
+        classic,
+        authKeys: keys,
+        cancelled: cancelled,
+      );
+      return NfcSessionResult(
+        tag: snapshot.info,
+        written: true,
+        verified: true,
+        notice:
+            'Reset ${result.sectorsReset}/${result.totalSectors} sectors '
+            '(${result.blocksCleared} data blocks cleared to factory blank).',
+      );
+    },
+    onFinally: keys?.clear,
+  );
+
+  /// Erases a writable NDEF tag (NTAG213/215/216, Ultralight, etc.) by writing
+  /// a standard NFC Forum empty NDEF record.
+  Future<NfcSessionResult> eraseNdefTag() => _runCustomSession(
+    onTag: (snapshot, cancelled) async {
+      final ndef = snapshot.ndef;
+      if (ndef == null) {
+        throw const NfcReadException(
+          'This tag does not expose NDEF. For MIFARE Classic cards, use Reset Classic to blank.',
+        );
+      }
+      if (!ndef.isWritable) {
+        throw const NfcReadException(
+          'This NDEF tag is locked read-only and cannot be erased.',
+        );
+      }
+      final emptyMessage = NdefMessage(
+        records: [
+          NdefRecord(
+            typeNameFormat: TypeNameFormat.empty,
+            type: Uint8List(0),
+            identifier: Uint8List(0),
+            payload: Uint8List(0),
+          ),
+        ],
+      );
+      await ndef.write(message: emptyMessage);
+      return NfcSessionResult(
+        tag: snapshot.info,
+        written: true,
+        verified: true,
+        notice: 'Tag content cleared. Ready to write new data.',
+      );
+    },
+  );
+
+  /// Automatically detects the tapped card type and clears/resets it to blank:
+  /// - MIFARE Classic: zeroes all user data blocks and restores factory NXP
+  ///   transport trailers (never modifies Block 0).
+  /// - Writable NDEF (NTAG213/215/216, Ultralight): writes an empty NDEF record.
+  Future<NfcSessionResult> clearCardToBlank({
+    MifareReadRequest? keys,
+  }) => _runCustomSession(
+    onTag: (snapshot, cancelled) async {
+      final classic = snapshot.mifare;
+      if (classic != null) {
+        final result = await resetMifareClassicToBlank(
+          classic,
+          authKeys: keys,
+          cancelled: cancelled,
+        );
+        return NfcSessionResult(
+          tag: snapshot.info,
+          written: true,
+          verified: true,
+          notice:
+              'MIFARE Classic reset: ${result.sectorsReset}/${result.totalSectors} sectors '
+              '(${result.blocksCleared} data blocks cleared to factory blank).',
+        );
+      }
+      final ndef = snapshot.ndef;
+      if (ndef != null) {
+        if (!ndef.isWritable) {
+          throw const NfcReadException(
+            'This tag is locked read-only and cannot be cleared.',
+          );
+        }
+        final emptyMessage = NdefMessage(
+          records: [
+            NdefRecord(
+              typeNameFormat: TypeNameFormat.empty,
+              type: Uint8List(0),
+              identifier: Uint8List(0),
+              payload: Uint8List(0),
+            ),
+          ],
+        );
+        await ndef.write(message: emptyMessage);
+        return NfcSessionResult(
+          tag: snapshot.info,
+          written: true,
+          verified: true,
+          notice: 'Smart tag content cleared. Ready to write new data.',
+        );
+      }
+      throw const NfcReadException(
+        'This card cannot be cleared on this phone (read-only or unsupported chip).',
+      );
+    },
+    onFinally: keys?.clear,
+  );
+
+  /// Reads user pages (page >= 4) from an NTAG / MIFARE Ultralight tag.
+  Future<({NfcTagInfo tag, Map<int, Uint8List> pages})> readUltralight({
+    int startPage = 4,
+    int pageCount = 12,
+  }) async {
+    Map<int, Uint8List> captured = const {};
+    final result = await _runCustomSession(
+      onTag: (snapshot, cancelled) async {
+        final ultralight = snapshot.ultralight;
+        if (ultralight == null) {
+          throw const NfcReadException(
+            'MIFARE Ultralight / NTAG page access is unavailable on this tag.',
+          );
+        }
+        captured = await readUltralightUserPages(
+          ultralight,
+          startPage: startPage,
+          pageCount: pageCount,
+          cancelled: cancelled,
+        );
+        return NfcSessionResult(
+          tag: snapshot.info,
+          notice: 'Read ${captured.length} Ultralight/NTAG user pages.',
+        );
+      },
+    );
+    return (tag: result.tag, pages: captured);
+  }
+
+  /// Writes 4-byte user pages (page >= 4) to an NTAG / MIFARE Ultralight tag.
+  Future<NfcSessionResult> writeUltralight(
+    Map<int, Uint8List> pages, {
+    bool verify = true,
+  }) => _runCustomSession(
+    onTag: (snapshot, cancelled) async {
+      final ultralight = snapshot.ultralight;
+      if (ultralight == null) {
+        throw const NfcReadException(
+          'MIFARE Ultralight / NTAG page access is unavailable on this tag.',
+        );
+      }
+      final count = await writeUltralightUserPages(
+        ultralight,
+        pages,
+        cancelled: cancelled,
+        verify: verify,
+      );
+      return NfcSessionResult(
+        tag: snapshot.info,
+        written: true,
+        verified: verify,
+        notice: verify
+            ? 'Wrote and verified $count Ultralight/NTAG pages.'
+            : 'Wrote $count Ultralight/NTAG pages.',
+      );
+    },
+  );
+
+  Future<NfcSessionResult> _runCustomSession({
+    required Future<NfcSessionResult> Function(
+      NfcTagSnapshot snapshot,
+      bool Function() cancelled,
+    )
+    onTag,
+    VoidCallback? onFinally,
+  }) async {
+    if (_pending != null) {
+      onFinally?.call();
+      throw const NfcReadException('An NFC session is already active.');
+    }
+    final manager = _injectedManager ?? NfcManager.instance;
+    final completion = Completer<NfcSessionResult>();
+    _pending = completion;
+    unawaited(
+      completion.future.then<void>(
+        (_) {},
+        onError: (Object _, StackTrace _) {},
+      ),
+    );
+    var started = false;
+    var reading = false;
+    try {
+      if (await manager.checkAvailability() != NfcAvailability.enabled) {
+        throw const NfcReadException(
+          'NFC is unavailable. Check device support and NFC settings.',
+        );
+      }
+      if (completion.isCompleted) return await completion.future;
+      started = true;
+      await manager.startSession(
+        pollingOptions: {NfcPollingOption.iso14443, NfcPollingOption.iso15693},
+        onSessionErrorIos: (error) {
+          if (!completion.isCompleted) {
+            completion.completeError(
+              NfcReadException('The NFC session ended: ${error.message}'),
+            );
+          }
+        },
+        onDiscovered: (tag) async {
+          if (reading || completion.isCompleted) return;
+          reading = true;
+          try {
+            final snapshot = _inspectTag(tag);
+            final result = await onTag(
+              snapshot,
+              () => completion.isCompleted,
+            );
+            if (!completion.isCompleted) completion.complete(result);
+          } catch (error, stack) {
+            if (!completion.isCompleted) completion.completeError(error, stack);
+          } finally {
+            reading = false;
+          }
+        },
+      );
+      return await completion.future.timeout(
+        timeout,
+        onTimeout: () {
+          const error = NfcReadException(
+            'The NFC session timed out. Keep the tag close and try again.',
+          );
+          if (!completion.isCompleted) completion.completeError(error);
+          throw error;
+        },
+      );
+    } finally {
+      onFinally?.call();
+      try {
+        if (started) await manager.stopSession();
+      } finally {
+        _pending = null;
+      }
+    }
+  }
+}

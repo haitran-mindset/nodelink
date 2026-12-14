@@ -1,0 +1,1138 @@
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'package:nfc_manager/nfc_manager.dart';
+import 'package:nfc_manager_ndef/nfc_manager_ndef.dart';
+import 'package:nodelink/app/providers.dart';
+import 'package:nodelink/core/services/nfc/nfc.dart';
+import 'package:nodelink/core/services/nfc/nfc_tag_inspector.dart';
+import 'package:nodelink/features/nfc_scanning/data/nfc_history_repository.dart';
+import 'package:nodelink/features/nfc_scanning/presentation/nfc_clone_screen.dart';
+
+import 'support/mock_nfc_manager.dart';
+
+class _FakeNdef implements Ndef {
+  _FakeNdef({this.corruptReadBack = false, this.isWritable = true});
+
+  @override
+  final bool isWritable;
+
+  @override
+  final int maxSize = 504;
+
+  @override
+  final Map<String, Object?> additionalData = const {};
+
+  NdefMessage? message;
+  final bool corruptReadBack;
+  int writes = 0;
+
+  @override
+  NdefMessage? get cachedMessage => message;
+
+  @override
+  Future<NdefMessage?> read() async {
+    if (corruptReadBack) {
+      return NdefMessage(records: [NdefRecordFactory.text('CORRUPTED')]);
+    }
+    return message;
+  }
+
+  @override
+  Future<void> write({required NdefMessage message}) async {
+    writes++;
+    this.message = message;
+  }
+
+  @override
+  Future<void> writeLock() async {}
+}
+
+class _FakeFormatable implements NdefFormatableWriter {
+  NdefMessage? formattedMessage;
+
+  @override
+  Future<void> format(NdefMessage firstMessage) async {
+    formattedMessage = firstMessage;
+  }
+}
+
+class _InMemoryClassicTag implements MifareMemoryReader {
+  _InMemoryClassicTag({Map<int, String>? expectedSectorKeys})
+    : expectedSectorKeys = expectedSectorKeys ?? const {};
+
+  @override
+  final int sectorCount = 16;
+
+  @override
+  final int blockCount = 64;
+
+  final Map<int, String> expectedSectorKeys;
+  final Map<int, Uint8List> memory = {};
+  final Set<int> writtenBlocks = {};
+
+  @override
+  Future<bool> authenticate(
+    int sector,
+    Uint8List key,
+    MifareKeyType type,
+  ) async {
+    final expected = expectedSectorKeys[sector] ?? 'FFFFFFFFFFFF';
+    final supplied = key
+        .map((b) => b.toRadixString(16).padLeft(2, '0'))
+        .join()
+        .toUpperCase();
+    return supplied == expected;
+  }
+
+  @override
+  Future<List<int>> readBlock(int block) async =>
+      memory[block] ?? Uint8List.fromList(List.filled(16, block & 0xff));
+
+  @override
+  Future<void> writeBlock(int block, Uint8List data) async {
+    writtenBlocks.add(block);
+    memory[block] = Uint8List.fromList(data);
+  }
+}
+
+class _InMemoryUltralight implements UltralightMemoryAccessor {
+  final Map<int, Uint8List> pages = {
+    for (var p = 0; p < 20; p++)
+      p: Uint8List.fromList([p, p + 1, p + 2, p + 3]),
+  };
+
+  @override
+  Future<Uint8List> readPages(int pageOffset) async {
+    final out = <int>[];
+    for (var i = 0; i < 4; i++) {
+      out.addAll(pages[pageOffset + i] ?? const [0, 0, 0, 0]);
+    }
+    return Uint8List.fromList(out);
+  }
+
+  @override
+  Future<void> writePage(int pageOffset, Uint8List data) async {
+    pages[pageOffset] = Uint8List.fromList(data);
+  }
+}
+
+class _FakeSecureStorage extends FlutterSecureStorage {
+  _FakeSecureStorage() : super();
+
+  final Map<String, String> _data = {};
+
+  @override
+  Future<String?> read({
+    required String key,
+    AppleOptions? iOptions,
+    AndroidOptions? aOptions,
+    LinuxOptions? lOptions,
+    WebOptions? webOptions,
+    AppleOptions? mOptions,
+    WindowsOptions? wOptions,
+  }) async => _data[key];
+
+  @override
+  Future<void> write({
+    required String key,
+    required String? value,
+    AppleOptions? iOptions,
+    AndroidOptions? aOptions,
+    LinuxOptions? lOptions,
+    WebOptions? webOptions,
+    AppleOptions? mOptions,
+    WindowsOptions? wOptions,
+  }) async {
+    if (value == null) {
+      _data.remove(key);
+    } else {
+      _data[key] = value;
+    }
+  }
+}
+
+void main() {
+  setUpAll(() {
+    sqfliteFfiInit();
+    databaseFactory = databaseFactoryFfi;
+  });
+
+  group('NfcTagAdvisor', () {
+    test('classifies NTAG215, MIFARE Classic 1K, and DESFire accurately', () {
+      final ntag215 = NfcTagAdvisor.inspect(
+        const NfcTagInfo(
+          type: 'MIFARE Ultralight',
+          technologies: ['NfcA', 'MifareUltralight', 'Ndef'],
+          ndefAvailable: true,
+          ndefWritable: true,
+          ndefCapacity: 504,
+        ),
+      );
+      expect(ntag215.chipFamily, 'NTAG215 (504B)');
+      expect(ntag215.support, NfcCloneSupport.directPhoneNdef);
+      expect(ntag215.isBlankReady, isTrue);
+
+      final classic = NfcTagAdvisor.inspect(
+        const NfcTagInfo(
+          type: 'MIFARE Classic 1K',
+          technologies: ['NfcA', 'MifareClassic'],
+          ndefAvailable: false,
+          memoryBytes: 1024,
+          sectorCount: 16,
+        ),
+      );
+      expect(classic.chipFamily, 'MIFARE Classic 1K');
+      expect(classic.support, NfcCloneSupport.androidClassicWithKeys);
+
+      final desfire = NfcTagAdvisor.inspect(
+        const NfcTagInfo(
+          type: 'ISO 14443-4',
+          technologies: ['IsoDep'],
+          ndefAvailable: false,
+        ),
+      );
+      expect(desfire.support, NfcCloneSupport.externalReaderOrRestricted);
+    });
+
+    test('analyzeContent distinguishes blank, data, protected, and incomplete Classic/NDEF cards', () {
+      const classicTag = NfcTagInfo(
+        type: 'MIFARE Classic 1K',
+        technologies: ['MifareClassic'],
+        ndefAvailable: false,
+      );
+
+      final blankClassic = NfcTagAdvisor.analyzeContent(
+        NfcSessionResult(
+          tag: classicTag,
+          memory: NfcMemoryDump(
+            totalSectors: 1,
+            sectors: [
+              NfcMemorySector(
+                index: 0,
+                status: NfcSectorStatus.read,
+                blocks: [
+                  NfcMemoryBlock(0, List.filled(16, 0x02)), // manufacturer
+                  NfcMemoryBlock(1, List.filled(16, 0x00)), // empty data
+                  NfcMemoryBlock(2, List.filled(16, 0x00)), // empty data
+                  NfcMemoryBlock(3, List.filled(16, 0xFF)), // trailer
+                ],
+              ),
+            ],
+          ),
+        ),
+      );
+      expect(blankClassic.state, NfcCardDataState.blank);
+      expect(blankClassic.label, contains('Blank card'));
+
+      final usedClassic = NfcTagAdvisor.analyzeContent(
+        NfcSessionResult(
+          tag: classicTag,
+          memory: NfcMemoryDump(
+            totalSectors: 1,
+            sectors: [
+              NfcMemorySector(
+                index: 0,
+                status: NfcSectorStatus.read,
+                blocks: [
+                  NfcMemoryBlock(0, List.filled(16, 0x02)),
+                  NfcMemoryBlock(1, List.filled(16, 0xAB)), // non-empty
+                  NfcMemoryBlock(2, List.filled(16, 0x00)),
+                  NfcMemoryBlock(3, List.filled(16, 0xFF)),
+                ],
+              ),
+            ],
+          ),
+        ),
+      );
+      expect(usedClassic.state, NfcCardDataState.hasData);
+      expect(usedClassic.nonEmptyDataBlocks, 1);
+
+      final protectedClassic = NfcTagAdvisor.analyzeContent(
+        NfcSessionResult(
+          tag: classicTag,
+          memory: NfcMemoryDump(
+            totalSectors: 1,
+            sectors: [
+              NfcMemorySector(
+                index: 0,
+                status: NfcSectorStatus.authenticationFailed,
+                blocks: [],
+              ),
+            ],
+          ),
+        ),
+      );
+      expect(protectedClassic.state, NfcCardDataState.protectedOrPartial);
+      expect(protectedClassic.protectedSectors, 1);
+
+      final blankNdef = NfcTagAdvisor.analyzeContent(
+        NfcSessionResult(
+          tag: const NfcTagInfo(
+            type: 'MIFARE Ultralight',
+            technologies: ['Ndef'],
+            ndefAvailable: true,
+            ndefWritable: true,
+          ),
+        ),
+      );
+      expect(blankNdef.state, NfcCardDataState.blank);
+      expect(blankNdef.label, 'Blank NDEF tag (0 records)');
+    });
+  });
+
+  group('NfcService NDEF format & post-write verification', () {
+    test(
+      'auto-formats NdefFormatable tag when formatIfNeeded is true',
+      () async {
+        final manager = MockNfcAdapter();
+        final formatable = _FakeFormatable();
+        final service = NfcService(
+          manager: manager,
+          inspectTag: (_) => NfcTagSnapshot(
+            info: const NfcTagInfo(
+              type: 'NFC-A (ISO 14443A)',
+              uid: '04:11:22:33',
+              technologies: ['NfcA', 'NdefFormatable'],
+              ndefAvailable: false,
+              ndefFormatable: true,
+            ),
+            ndefFormatable: formatable,
+          ),
+        );
+        final msg = NdefMessage(records: [NdefRecordFactory.text('Card #1')]);
+        final future = service.session(write: msg, formatIfNeeded: true);
+        await manager.started.future;
+        manager.discovered!(const NfcTag(data: {}));
+        final result = await future;
+
+        expect(result.written, isTrue);
+        expect(result.formatted, isTrue);
+        expect(formatable.formattedMessage, isNotNull);
+      },
+    );
+
+    test('verifies written NDEF bytes and rejects mismatch', () async {
+      final manager = MockNfcAdapter();
+      final goodNdef = _FakeNdef();
+      final goodService = NfcService(
+        manager: manager,
+        inspectTag: (_) => NfcTagSnapshot(
+          info: const NfcTagInfo(
+            type: 'MIFARE Ultralight',
+            uid: '04:AA:BB:CC',
+            technologies: ['NfcA', 'Ndef'],
+            ndefAvailable: true,
+            ndefWritable: true,
+            ndefCapacity: 504,
+          ),
+          ndef: goodNdef,
+        ),
+      );
+      final msg = NdefMessage(records: [NdefRecordFactory.text('Verified!')]);
+      final okFuture = goodService.session(write: msg, verifyAfterWrite: true);
+      await manager.started.future;
+      manager.discovered!(const NfcTag(data: {}));
+      final okResult = await okFuture;
+      expect(okResult.written, isTrue);
+      expect(okResult.verified, isTrue);
+
+      final badManager = MockNfcAdapter();
+      final badNdef = _FakeNdef(corruptReadBack: true);
+      final badService = NfcService(
+        manager: badManager,
+        inspectTag: (_) => NfcTagSnapshot(
+          info: const NfcTagInfo(
+            type: 'MIFARE Ultralight',
+            technologies: ['NfcA', 'Ndef'],
+            ndefAvailable: true,
+            ndefWritable: true,
+            ndefCapacity: 504,
+          ),
+          ndef: badNdef,
+        ),
+      );
+      final badFuture = badService.session(write: msg, verifyAfterWrite: true);
+      final checked = expectLater(badFuture, throwsA(isA<NfcReadException>()));
+      await badManager.started.future;
+      badManager.discovered!(const NfcTag(data: {}));
+      await checked;
+    });
+  });
+
+  group('MIFARE Classic per-sector keys & safe data-block writes', () {
+    test('reads multi-sector card with per-sector key profile', () async {
+      final tag = _InMemoryClassicTag(
+        expectedSectorKeys: {1: 'A0A1A2A3A4A5', 2: 'D3F7D3F7D3F7'},
+      );
+      final profile = MifareKeyProfile(
+        id: 'p1',
+        name: 'Building A',
+        sectorKeys: const [
+          MifareSectorKeyEntry(sector: 1, keyHex: 'A0A1A2A3A4A5'),
+          MifareSectorKeyEntry(
+            sector: 2,
+            keyHex: 'D3F7D3F7D3F7',
+            keyType: MifareKeyType.b,
+          ),
+        ],
+      );
+      final dump = await readMifareMemory(
+        tag,
+        profile.toReadRequest(),
+        cancelled: () => false,
+      );
+      expect(dump.sectorsRead, 16);
+    });
+
+    test('automatic session reads NDEF-formatted Classic 1K using MAD/NFC Forum keys', () async {
+      final manager = MockNfcAdapter();
+      final ndefClassic = _InMemoryClassicTag(
+        expectedSectorKeys: {
+          0: 'A0A1A2A3A4A5',
+          for (var s = 1; s < 16; s++) s: 'D3F7D3F7D3F7',
+        },
+      );
+      final ndef = _FakeNdef()
+        ..message = NdefMessage(records: [NdefRecordFactory.text('Hai')]);
+      final service = NfcService(
+        manager: manager,
+        inspectTag: (_) => NfcTagSnapshot(
+          info: const NfcTagInfo(
+            type: 'MIFARE Classic 1K',
+            uid: '02:00:00:00',
+            technologies: ['MifareClassic', 'NfcA', 'Ndef'],
+            ndefAvailable: true,
+            ndefWritable: true,
+            ndefCapacity: 716,
+            sectorCount: 16,
+            blockCount: 64,
+            memoryBytes: 1024,
+          ),
+          ndef: ndef,
+          mifare: ndefClassic,
+        ),
+      );
+      final future = service.session();
+      await manager.started.future;
+      manager.discovered!(const NfcTag(data: {}));
+      final result = await future;
+
+      expect(result.records.single.text, 'Hai');
+      expect(result.memory, isNotNull);
+      expect(result.memory!.sectorsRead, 16);
+      expect(result.memory!.blocksRead, 64);
+      expect(result.notice, isNull);
+    });
+
+    test(
+      'writes and verifies data blocks while blocking trailers and block 0',
+      () async {
+        final tag = _InMemoryClassicTag();
+        final payload = Uint8List.fromList(List.generate(16, (i) => i + 10));
+
+        final count = await writeMifareDataBlocks(
+          tag,
+          MifareReadRequest.factoryDefault(),
+          {4: payload},
+          cancelled: () => false,
+        );
+        expect(count, 1);
+        expect(tag.writtenBlocks, {4});
+        expect(tag.memory[4], payload);
+
+        await expectLater(
+          writeMifareDataBlocks(
+            tag,
+            MifareReadRequest.factoryDefault(),
+            {0: payload},
+            cancelled: () => false,
+          ),
+          throwsA(isA<NfcReadException>()),
+        );
+        await expectLater(
+          writeMifareDataBlocks(
+            tag,
+            MifareReadRequest.factoryDefault(),
+            {7: payload}, // Sector 1 trailer
+            cancelled: () => false,
+          ),
+          throwsA(isA<NfcReadException>()),
+        );
+      },
+    );
+  });
+
+  group('Ultralight / NTAG user pages', () {
+    test(
+      'reads and writes user pages >= 4 and blocks reserved pages 0..3',
+      () async {
+        final tag = _InMemoryUltralight();
+        final read = await readUltralightUserPages(
+          tag,
+          startPage: 4,
+          pageCount: 4,
+          cancelled: () => false,
+        );
+        expect(read.keys, [4, 5, 6, 7]);
+
+        final written = await writeUltralightUserPages(
+          tag,
+          {
+            4: Uint8List.fromList([0xAA, 0xBB, 0xCC, 0xDD]),
+          },
+          cancelled: () => false,
+        );
+        expect(written, 1);
+        expect(tag.pages[4], [0xAA, 0xBB, 0xCC, 0xDD]);
+
+        await expectLater(
+          writeUltralightUserPages(
+            tag,
+            {
+              2: Uint8List.fromList([1, 2, 3, 4]),
+            },
+            cancelled: () => false,
+          ),
+          throwsA(isA<NfcReadException>()),
+        );
+      },
+    );
+  });
+
+  group('MifareKeyProfileStore & NfcHistory service metadata', () {
+    test('saves, lists, and removes encrypted key profiles', () async {
+      final store = MifareKeyProfileStore(storage: _FakeSecureStorage());
+      final saved = await store.save(
+        name: 'Office Gate',
+        defaultKeyHex: 'FFFFFFFFFFFF',
+        sectorKeys: const [
+          MifareSectorKeyEntry(sector: 3, keyHex: '112233445566'),
+        ],
+      );
+      final list = await store.list();
+      expect(list, hasLength(1));
+      expect(list.first.name, 'Office Gate');
+      expect(list.first.sectorKeys.single.sector, 3);
+
+      await store.remove(saved.id);
+      expect(await store.list(), isEmpty);
+    });
+
+    test(
+      'persists category, customerName, and copiesMade in NfcHistoryRepository',
+      () async {
+        final dir = Directory.systemTemp.createTempSync('nodelink_svc_hist_');
+        final repo = NfcHistoryRepository(directory: () async => dir);
+        addTearDown(() async {
+          await repo.close();
+          if (dir.existsSync()) dir.deleteSync(recursive: true);
+        });
+        final scan = NfcSessionResult(
+          tag: const NfcTagInfo(
+            type: 'MIFARE Ultralight',
+            uid: '04:99:88:77',
+            technologies: ['Ndef'],
+            ndefAvailable: true,
+          ),
+          records: [NdefCodec.inspect(NdefRecordFactory.text('Room 302'))],
+        );
+        final added = await repo.add(
+          scan,
+          name: 'Apartment Key',
+          origin: NfcHistoryOrigin.scan,
+          category: NfcCardCategory.elevator,
+          customerName: 'Nguyen Van A',
+        );
+        await repo.incrementCopies(added.id, delta: 3);
+
+        final loaded = (await repo.list()).single;
+        expect(loaded.category, NfcCardCategory.elevator);
+        expect(loaded.customerName, 'Nguyen Van A');
+        expect(loaded.copiesMade, 3);
+      },
+    );
+  });
+
+  group('NfcCloneScreen UI', () {
+    testWidgets('copies NDEF card and displays verified copy log', (
+      tester,
+    ) async {
+      final sourceScan = NfcSessionResult(
+        tag: const NfcTagInfo(
+          type: 'MIFARE Ultralight',
+          uid: '04:01:02:03',
+          technologies: ['NfcA', 'MifareUltralight', 'Ndef'],
+          ndefAvailable: true,
+          ndefWritable: true,
+          ndefCapacity: 504,
+        ),
+        records: [NdefCodec.inspect(NdefRecordFactory.text('VIP Member'))],
+      );
+
+      final manager = MockNfcAdapter();
+      final targetNdef = _FakeNdef();
+      final service = NfcService(
+        manager: manager,
+        inspectTag: (_) => NfcTagSnapshot(
+          info: const NfcTagInfo(
+            type: 'MIFARE Ultralight',
+            uid: '04:DE:AD:BE',
+            technologies: ['NfcA', 'MifareUltralight', 'Ndef'],
+            ndefAvailable: true,
+            ndefWritable: true,
+            ndefCapacity: 504,
+          ),
+          ndef: targetNdef,
+        ),
+      );
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [nfcProvider.overrideWithValue(service)],
+          child: MaterialApp(
+            home: NfcCloneScreen(
+              sourceScan: sourceScan,
+              sourceLabel: 'VIP Card',
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.scrollUntilVisible(
+        find.text('Copy to blank card'),
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.ensureVisible(find.text('Copy to blank card'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Copy to blank card'));
+      await tester.pump();
+      await tester.pump();
+      expect(manager.started.isCompleted, isTrue);
+      manager.discovered!(const NfcTag(data: {}));
+      await tester.pumpAndSettle();
+
+      expect(targetNdef.writes, 1);
+      await tester.scrollUntilVisible(
+        find.textContaining('Written & verified'),
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      expect(find.textContaining('Written & verified'), findsOneWidget);
+    });
+
+    testWidgets(
+      'batch copy pauses after card 1, rejects same UID on card 2, and completes on a new blank',
+      (tester) async {
+        final manager = MockNfcAdapter();
+        final targetNdef = _FakeNdef();
+        var currentUid = '04:DE:AD:01';
+        final sourceScan = NfcSessionResult(
+          tag: const NfcTagInfo(
+            type: 'MIFARE Ultralight',
+            uid: '04:01:02:03',
+            technologies: ['NfcA', 'Ndef'],
+            ndefAvailable: true,
+            ndefWritable: true,
+            ndefCapacity: 504,
+          ),
+          records: [NdefCodec.inspect(NdefRecordFactory.text('VIP'))],
+        );
+        final service = NfcService(
+          manager: manager,
+          inspectTag: (_) => NfcTagSnapshot(
+            info: NfcTagInfo(
+              type: 'MIFARE Ultralight',
+              uid: currentUid,
+              technologies: const ['NfcA', 'Ndef'],
+              ndefAvailable: true,
+              ndefWritable: true,
+              ndefCapacity: 504,
+            ),
+            ndef: targetNdef,
+          ),
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [nfcProvider.overrideWithValue(service)],
+            child: MaterialApp(
+              home: NfcCloneScreen(
+                sourceScan: sourceScan,
+                sourceLabel: 'VIP Card',
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Select 2 copies
+        await tester.scrollUntilVisible(
+          find.widgetWithText(ChoiceChip, '2×'),
+          200,
+          scrollable: find.byType(Scrollable).first,
+        );
+        await tester.tap(find.widgetWithText(ChoiceChip, '2×'));
+        await tester.pumpAndSettle();
+
+        await tester.scrollUntilVisible(
+          find.text('Start batch copy (2 cards)'),
+          200,
+          scrollable: find.byType(Scrollable).first,
+        );
+        await tester.tap(find.text('Start batch copy (2 cards)'));
+        await tester.pump();
+        await tester.pump();
+
+        // Complete card 1
+        manager.discovered!(const NfcTag(data: {}));
+        await tester.pumpAndSettle();
+
+        // Must pause at 1 write and show Next card (2 / 2)
+        expect(targetNdef.writes, 1);
+        expect(find.text('Next card (2 / 2)'), findsOneWidget);
+        expect(find.text('Finish'), findsOneWidget);
+
+        // Tap Next card (2 / 2) but accidentally tap the SAME card UID -> rejected!
+        await tester.ensureVisible(find.text('Next card (2 / 2)'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Next card (2 / 2)'));
+        await tester.pump();
+        await tester.pump();
+        manager.discovered!(const NfcTag(data: {}));
+        await tester.pumpAndSettle();
+
+        expect(targetNdef.writes, 1);
+        expect(find.textContaining('Same card (04:DE:AD:01)'), findsWidgets);
+
+        // Now switch to a different blank card UID and tap Next card (2 / 2)
+        currentUid = '04:DE:AD:02';
+        await tester.ensureVisible(find.text('Next card (2 / 2)'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Next card (2 / 2)'));
+        await tester.pump();
+        await tester.pump();
+        manager.discovered!(const NfcTag(data: {}));
+        await tester.pumpAndSettle();
+
+        expect(targetNdef.writes, 2);
+        expect(find.text('Completed 2 of 2 copies.'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'clones MIFARE Classic 13.56 MHz data blocks after owner consent and auto-clears dump',
+      (tester) async {
+        final classicDump = NfcMemoryDump(
+          totalSectors: 16,
+          sectors: [
+            NfcMemorySector(
+              index: 0,
+              status: NfcSectorStatus.read,
+              blocks: [
+                NfcMemoryBlock(0, List.filled(16, 0x01)), // protected block 0
+                NfcMemoryBlock(1, List.filled(16, 0x11)), // writable
+                NfcMemoryBlock(2, List.filled(16, 0x22)), // writable
+                NfcMemoryBlock(3, List.filled(16, 0xFF)), // protected trailer
+              ],
+            ),
+          ],
+        );
+        final sourceScan = NfcSessionResult(
+          tag: const NfcTagInfo(
+            type: 'MIFARE Classic 1K',
+            uid: 'AA:BB:CC:DD',
+            technologies: ['NfcA', 'MifareClassic'],
+            ndefAvailable: false,
+            classicMemoryAvailable: true,
+            memoryBytes: 1024,
+            sectorCount: 16,
+            blockCount: 64,
+          ),
+          memory: classicDump,
+        );
+
+        final manager = MockNfcAdapter();
+        final targetClassic = _InMemoryClassicTag();
+        final service = NfcService(
+          manager: manager,
+          inspectTag: (_) => NfcTagSnapshot(
+            info: const NfcTagInfo(
+              type: 'MIFARE Classic 1K',
+              uid: '11:22:33:44',
+              technologies: ['NfcA', 'MifareClassic'],
+              ndefAvailable: false,
+              classicMemoryAvailable: true,
+            ),
+            mifare: targetClassic,
+          ),
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [nfcProvider.overrideWithValue(service)],
+            child: MaterialApp(
+              home: NfcCloneScreen(
+                sourceScan: sourceScan,
+                sourceLabel: 'Elevator Card',
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Copy button is disabled until owner authorization is confirmed.
+        await tester.scrollUntilVisible(
+          find.text('Copy Classic blocks'),
+          200,
+          scrollable: find.byType(Scrollable).first,
+        );
+        final copyButton = find.widgetWithText(
+          FilledButton,
+          'Copy Classic blocks',
+        );
+        expect(tester.widget<FilledButton>(copyButton).onPressed, isNull);
+
+        await tester.scrollUntilVisible(
+          find.text('Customer confirmed ownership / authorization'),
+          -200,
+          scrollable: find.byType(Scrollable).first,
+        );
+        await tester.ensureVisible(
+          find.text('Customer confirmed ownership / authorization'),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.text('Customer confirmed ownership / authorization'),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.scrollUntilVisible(
+          find.text('Copy Classic blocks'),
+          200,
+          scrollable: find.byType(Scrollable).first,
+        );
+        await tester.ensureVisible(copyButton);
+        await tester.pumpAndSettle();
+        await tester.tap(copyButton);
+        await tester.pump();
+        await tester.pump();
+        expect(manager.started.isCompleted, isTrue);
+        manager.discovered!(const NfcTag(data: {}));
+        await tester.pumpAndSettle();
+
+        expect(targetClassic.writtenBlocks, {1, 2});
+        expect(targetClassic.writtenBlocks.contains(0), isFalse);
+        expect(targetClassic.writtenBlocks.contains(3), isFalse);
+        await tester.scrollUntilVisible(
+          find.textContaining('2 blocks written & verified'),
+          200,
+          scrollable: find.byType(Scrollable).first,
+        );
+        expect(
+          find.textContaining('2 blocks written & verified'),
+          findsOneWidget,
+        );
+        expect(
+          find.textContaining('Source dump cleared from memory'),
+          findsOneWidget,
+        );
+      },
+    );
+  });
+
+  group(
+    'Business Card+ bundle, Ultralight session & History backup restore',
+    () {
+      test(
+        'businessCardBundle builds multi-record vCard + URL NDEF message',
+        () {
+          final msg = NdefRecordFactory.businessCardBundle(
+            name: 'Tran Hai',
+            organization: 'NodeLink Studio',
+            title: 'Founder',
+            phone: '+84901234567',
+            email: 'hai@example.com',
+            websiteUrl: 'https://zalo.me/0901234567',
+          );
+          expect(msg.records, hasLength(2));
+          final vcardText = NdefCodec.inspect(msg.records.first).text!;
+          expect(vcardText, contains('FN:Tran Hai'));
+          expect(vcardText, contains('ORG:NodeLink Studio'));
+          expect(vcardText, contains('TITLE:Founder'));
+          expect(vcardText, contains('URL:https://zalo.me/0901234567'));
+          final urlText = NdefCodec.inspect(msg.records.last).text!;
+          expect(urlText, 'https://zalo.me/0901234567');
+        },
+      );
+
+      test(
+        'NfcService readUltralight and writeUltralight round-trip pages',
+        () async {
+          final manager1 = MockNfcAdapter();
+          final tag = _InMemoryUltralight();
+          final readService = NfcService(
+            manager: manager1,
+            inspectTag: (_) => NfcTagSnapshot(
+              info: const NfcTagInfo(
+                type: 'MIFARE Ultralight',
+                uid: '04:01:02:03',
+                technologies: ['MifareUltralight'],
+                ndefAvailable: false,
+              ),
+              ultralight: tag,
+            ),
+          );
+          final readFuture = readService.readUltralight(
+            startPage: 4,
+            pageCount: 4,
+          );
+          await manager1.started.future;
+          manager1.discovered!(const NfcTag(data: {}));
+          final readRes = await readFuture;
+          expect(readRes.pages.keys, [4, 5, 6, 7]);
+
+          final manager2 = MockNfcAdapter();
+          final writeService = NfcService(
+            manager: manager2,
+            inspectTag: (_) => NfcTagSnapshot(
+              info: const NfcTagInfo(
+                type: 'MIFARE Ultralight',
+                uid: '04:01:02:03',
+                technologies: ['MifareUltralight'],
+                ndefAvailable: false,
+              ),
+              ultralight: tag,
+            ),
+          );
+          final writeFuture = writeService.writeUltralight({
+            4: Uint8List.fromList([0x12, 0x34, 0x56, 0x78]),
+          });
+          await manager2.started.future;
+          manager2.discovered!(const NfcTag(data: {}));
+          final writeRes = await writeFuture;
+          expect(writeRes.written, isTrue);
+          expect(writeRes.verified, isTrue);
+          expect(tag.pages[4], [0x12, 0x34, 0x56, 0x78]);
+        },
+      );
+
+      test(
+        'NfcHistoryRepository exports and restores backup JSON safely',
+        () async {
+          final dir1 = Directory.systemTemp.createTempSync('nodelink_bkp_src_');
+          final dir2 = Directory.systemTemp.createTempSync('nodelink_bkp_dst_');
+          final src = NfcHistoryRepository(directory: () async => dir1);
+          final dst = NfcHistoryRepository(directory: () async => dir2);
+          addTearDown(() async {
+            await src.close();
+            await dst.close();
+            if (dir1.existsSync()) dir1.deleteSync(recursive: true);
+            if (dir2.existsSync()) dir2.deleteSync(recursive: true);
+          });
+          final scan = NfcSessionResult(
+            tag: const NfcTagInfo(
+              type: 'MIFARE Ultralight',
+              uid: '04:55:66:77',
+              technologies: ['Ndef'],
+              ndefAvailable: true,
+            ),
+            records: [
+              NdefCodec.inspect(NdefRecordFactory.text('Business Card')),
+            ],
+          );
+          await src.add(
+            scan,
+            name: 'Client Card',
+            origin: NfcHistoryOrigin.scan,
+            category: NfcCardCategory.businessCard,
+            customerName: 'Le Minh',
+          );
+          final backupJson = await src.exportBackupJson();
+
+          final restored = await dst.importBackupJson(backupJson);
+          expect(restored, 1);
+          final entries = await dst.list();
+          expect(entries, hasLength(1));
+          expect(entries.single.category, NfcCardCategory.businessCard);
+          expect(entries.single.customerName, 'Le Minh');
+
+          // Re-importing the same backup deduplicates without duplicating entries.
+          expect(await dst.importBackupJson(backupJson), 0);
+          expect(await dst.list(), hasLength(1));
+
+          // Invalid backup fails without touching existing data.
+          await expectLater(
+            dst.importBackupJson('{"version":999}'),
+            throwsFormatException,
+          );
+          expect(await dst.list(), hasLength(1));
+        },
+      );
+
+      test(
+        'resetMifareClassicToBlank clears all data blocks, restores factory trailers, and never touches Block 0',
+        () async {
+          final tag = _InMemoryClassicTag();
+          tag.memory[0] = Uint8List.fromList(List.filled(16, 0xAA));
+          tag.memory[1] = Uint8List.fromList(List.filled(16, 0x42));
+          tag.memory[4] = Uint8List.fromList(List.filled(16, 0x99));
+
+          final result = await resetMifareClassicToBlank(
+            tag,
+            cancelled: () => false,
+          );
+
+          expect(result.sectorsReset, 16);
+          expect(result.totalSectors, 16);
+          expect(result.blocksCleared, 47);
+          expect(tag.writtenBlocks.contains(0), isFalse);
+          expect(tag.memory[0], List.filled(16, 0xAA));
+          expect(tag.memory[1], List.filled(16, 0x00));
+          expect(tag.memory[4], List.filled(16, 0x00));
+          expect(tag.memory[3], mifareFactoryTransportTrailer);
+          expect(tag.memory[63], mifareFactoryTransportTrailer);
+        },
+      );
+
+      test(
+        'eraseNdefTag writes an empty NDEF record on writable tags and rejects read-only tags',
+        () async {
+          final manager = MockNfcAdapter();
+          final writableNdef = _FakeNdef()
+            ..message = NdefMessage(
+              records: [NdefRecordFactory.text('Old card')],
+            );
+          final service = NfcService(
+            manager: manager,
+            inspectTag: (_) => NfcTagSnapshot(
+              info: const NfcTagInfo(
+                type: 'MIFARE Ultralight',
+                uid: '04:11:22:33',
+                technologies: ['NfcA', 'Ndef'],
+                ndefAvailable: true,
+                ndefWritable: true,
+              ),
+              ndef: writableNdef,
+            ),
+          );
+
+          final future = service.eraseNdefTag();
+          await manager.started.future;
+          manager.discovered!(const NfcTag(data: {}));
+          final result = await future;
+
+          expect(result.written, isTrue);
+          expect(writableNdef.message?.records, hasLength(1));
+          expect(
+            writableNdef.message?.records.single.typeNameFormat,
+            TypeNameFormat.empty,
+          );
+
+          // Scanning an erased tag containing only an empty record reports blank.
+          final analyzed = NfcTagAdvisor.analyzeContent(
+            NfcSessionResult(
+              tag: result.tag,
+              records: [
+                NdefCodec.inspect(writableNdef.message!.records.single),
+              ],
+            ),
+          );
+          expect(analyzed.state, NfcCardDataState.blank);
+          expect(analyzed.label, 'Blank NDEF tag (0 records)');
+
+          // Read-only NDEF tag is rejected cleanly.
+          final roManager = MockNfcAdapter();
+          final roService = NfcService(
+            manager: roManager,
+            inspectTag: (_) => NfcTagSnapshot(
+              info: const NfcTagInfo(
+                type: 'MIFARE Ultralight',
+                uid: '04:44:55:66',
+                technologies: ['NfcA', 'Ndef'],
+                ndefAvailable: true,
+                ndefWritable: false,
+              ),
+              ndef: _FakeNdef(isWritable: false),
+            ),
+          );
+          final roFuture = roService.eraseNdefTag();
+          final checked = expectLater(
+            roFuture,
+            throwsA(isA<NfcReadException>()),
+          );
+          await roManager.started.future;
+          roManager.discovered!(const NfcTag(data: {}));
+          await checked;
+        },
+      );
+
+      test(
+        'clearCardToBlank auto-detects MIFARE Classic reset vs NDEF tag clear',
+        () async {
+          // 1. MIFARE Classic card -> full factory reset
+          final classicManager = MockNfcAdapter();
+          final classicTag = _InMemoryClassicTag();
+          classicTag.memory[1] = Uint8List.fromList(List.filled(16, 0x55));
+          final classicService = NfcService(
+            manager: classicManager,
+            inspectTag: (_) => NfcTagSnapshot(
+              info: const NfcTagInfo(
+                type: 'MIFARE Classic 1K',
+                uid: '01:02:03:04',
+                technologies: ['MifareClassic', 'NfcA'],
+                ndefAvailable: false,
+              ),
+              mifare: classicTag,
+            ),
+          );
+          final classicFuture = classicService.clearCardToBlank();
+          await classicManager.started.future;
+          classicManager.discovered!(const NfcTag(data: {}));
+          final classicRes = await classicFuture;
+          expect(classicRes.written, isTrue);
+          expect(classicRes.notice, contains('MIFARE Classic reset'));
+          expect(classicTag.memory[1], List.filled(16, 0x00));
+          expect(classicTag.memory[3], mifareFactoryTransportTrailer);
+
+          // 2. Smart NTAG/NDEF tag -> empty NDEF record
+          final ndefManager = MockNfcAdapter();
+          final ndefTag = _FakeNdef()
+            ..message = NdefMessage(
+              records: [NdefRecordFactory.text('Old business card')],
+            );
+          final ndefService = NfcService(
+            manager: ndefManager,
+            inspectTag: (_) => NfcTagSnapshot(
+              info: const NfcTagInfo(
+                type: 'MIFARE Ultralight',
+                uid: '04:AA:BB:CC',
+                technologies: ['NfcA', 'Ndef'],
+                ndefAvailable: true,
+                ndefWritable: true,
+              ),
+              ndef: ndefTag,
+            ),
+          );
+          final ndefFuture = ndefService.clearCardToBlank();
+          await ndefManager.started.future;
+          ndefManager.discovered!(const NfcTag(data: {}));
+          final ndefRes = await ndefFuture;
+          expect(ndefRes.written, isTrue);
+          expect(ndefRes.notice, contains('Smart tag content cleared'));
+          expect(
+            ndefTag.message?.records.single.typeNameFormat,
+            TypeNameFormat.empty,
+          );
+        },
+      );
+    },
+  );
+}
