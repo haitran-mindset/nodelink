@@ -13,6 +13,10 @@ NfcSessionResult scan({
     ndefAvailable: false,
     uid: uid,
     sectorCount: sectors,
+    protocols: const ['ISO 14443-A'],
+    atqa: '00:04',
+    sak: '08',
+    classicMemoryAvailable: true,
   ),
   memory: NfcMemoryDump(sectors: memory, totalSectors: sectors),
   written: written,
@@ -27,6 +31,37 @@ NfcMemoryBlock block(int index, [int value = 0]) =>
     NfcMemoryBlock(index, List.filled(16, value));
 
 void main() {
+  test('full match requires equal metadata and complete valid memory', () {
+    final complete = [
+      for (var i = 0; i < 16; i++)
+        sector(i, [for (var j = 0; j < 4; j++) block(i * 4 + j)]),
+    ];
+    final source = scan(memory: complete);
+    expect(
+      NfcTagComparison.compare(source, scan(memory: complete)).overallMatch,
+      NfcMatch.same,
+    );
+    expect(
+      NfcTagComparison.compare(
+        source,
+        scan(memory: complete.take(15).toList()),
+      ).overallMatch,
+      NfcMatch.unknown,
+    );
+    expect(
+      NfcTagComparison.compare(
+        source,
+        scan(memory: complete, uid: 'AA:02:03:04'),
+      ).overallMatch,
+      NfcMatch.different,
+    );
+    final changed = [...complete];
+    changed[0] = sector(0, [block(0), block(1, 1), block(2), block(3)]);
+    expect(
+      NfcTagComparison.compare(source, scan(memory: changed)).overallMatch,
+      NfcMatch.different,
+    );
+  });
   test('missing data is unknown, never equal to zero', () {
     final comparison = NfcTagComparison.compare(
       scan(

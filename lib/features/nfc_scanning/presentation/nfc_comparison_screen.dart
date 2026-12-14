@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../app/providers.dart';
 import '../../../core/services/nfc/nfc.dart';
 import '../../../shared/widgets/app_select.dart';
+import '../../../shared/widgets/ui_components.dart';
 import 'widgets/nfc_memory_bytes.dart';
 import '../data/nfc_history_repository.dart';
 import 'nfc_history_screen.dart';
@@ -231,6 +232,23 @@ class _NfcComparisonScreenState extends ConsumerState<NfcComparisonScreen> {
             ),
           const SizedBox(height: 16),
           if (comparison != null) ...[
+            switch (comparison.overallMatch) {
+              NfcMatch.same => const InfoNotice(
+                title: 'Full comparison match',
+                message: 'The reported UID, compared properties, and all comparable memory bytes match. Sector keys are excluded.',
+                isSuccess: true,
+              ),
+              NfcMatch.different => const InfoNotice(
+                title: 'Differences found',
+                message:
+                    'Check the technical comparison and memory details below.',
+              ),
+              NfcMatch.unknown => const InfoNotice(
+                title: 'Full match not confirmed',
+                message: 'Some properties or memory could not be compared.',
+              ),
+            },
+            const SizedBox(height: 16),
             Text(
               comparison.summary,
               style: Theme.of(context).textTheme.titleLarge,

@@ -160,3 +160,24 @@ an NFC session. Origin labels stay visible. Only compatible Classic geometry is
 compared byte by byte; unread bytes and key slots remain outside equality claims.
 Matching metadata/data does not establish CUID/Gen2 status, writable UID or
 acceptance by an access reader.
+
+### CUID UID editor
+
+Open **Clone & Batch Copy → Change CUID UID**. The screen follows three steps:
+read a card, edit its UID, then write and verify a compatible CUID card.
+A complete block 0 from the source scan is prefilled. Otherwise tap **Read card**.
+The selected target key profile supplies the sector 0 key and key type; these
+settings are under **Card connection**.
+
+When the reported UID is four bytes and matches the start of block 0, the
+simple editor changes only UID bytes and recalculates BCC as XOR of those four
+bytes, preserving the remaining bytes. See [NXP AN10927](https://www.nxp.com/docs/en/application-note/AN10927.pdf).
+Invalid input disables writing. Unknown or other UID layouts use the advanced
+16-byte editor, which writes bytes exactly as entered without BCC correction.
+Incorrect raw bytes can make the card unreadable.
+
+Writing requires a compatible Android MIFARE Classic phone and a CUID / Gen2
+card supporting authenticated block 0 writes. Proprietary unlock commands are
+not implemented. Every write reads back all 16 bytes for verification. Remove
+and scan the card again after success to obtain its new UID. Clone/batch copy
+and reset still preserve block 0.

@@ -1,3 +1,5 @@
+import 'package:flutter/foundation.dart';
+
 import 'mifare_classic_layout.dart';
 import 'nfc_models.dart';
 
@@ -168,6 +170,25 @@ class NfcBlockComparison {
       : NfcMatch.different;
 }
 
+NfcMatch _compareNdef(NfcSessionResult source, NfcSessionResult target) {
+  final a = source.records;
+  final b = target.records;
+  if ((source.tag.ndefAvailable && a.isEmpty) ||
+      (target.tag.ndefAvailable && b.isEmpty)) {
+    return NfcMatch.unknown;
+  }
+  if (a.length != b.length) return NfcMatch.different;
+  for (var i = 0; i < a.length; i++) {
+    if (a[i].typeNameFormat != b[i].typeNameFormat ||
+        !listEquals(a[i].type, b[i].type) ||
+        !listEquals(a[i].identifier, b[i].identifier) ||
+        !listEquals(a[i].payload, b[i].payload)) {
+      return NfcMatch.different;
+    }
+  }
+  return NfcMatch.same;
+}
+
 /// Read-only structural and returned-byte comparison, never credential validation.
 class NfcTagComparison {
   NfcTagComparison._({
@@ -176,6 +197,7 @@ class NfcTagComparison {
     required this.sourceCoverage,
     required this.targetCoverage,
     required this.structure,
+    required this.overallMatch,
     required List<NfcPropertyComparison> properties,
     required List<NfcBlockComparison> blocks,
   }) : properties = List.unmodifiable(properties),
@@ -267,16 +289,35 @@ class NfcTagComparison {
       ),
       field(
         'NDEF writable',
-        yesNo(source.tag.ndefWritable),
-        yesNo(target.tag.ndefWritable),
+        source.tag.ndefAvailable
+            ? yesNo(source.tag.ndefWritable)
+            : 'Not applicable',
+        target.tag.ndefAvailable
+            ? yesNo(target.tag.ndefWritable)
+            : 'Not applicable',
       ),
       field(
         'Classic access on this phone',
         yesNo(source.tag.classicMemoryAvailable),
         yesNo(target.tag.classicMemoryAvailable),
       ),
-      field('UID write capability', null, null),
-      field('CUID / Gen2 verification', null, null),
+      NfcPropertyComparison(
+        'NDEF records',
+        source.records.length.toString(),
+        target.records.length.toString(),
+        _compareNdef(source, target),
+      ),
+    ];
+    final blocks = <NfcBlockComparison>[
+      if (sameLayout)
+        for (var index = 0; index < a.layout!.blockCount; index++)
+          NfcBlockComparison(
+            index: index,
+            sector: a.layout!.sectorOfBlock(index),
+            role: a.layout!.roleOfBlock(index),
+            source: a.blocks[index],
+            target: b.blocks[index],
+          ),
     ];
     return NfcTagComparison._(
       source: source,
@@ -284,18 +325,29 @@ class NfcTagComparison {
       sourceCoverage: a,
       targetCoverage: b,
       structure: structure,
-      properties: properties,
-      blocks: [
-        if (sameLayout)
-          for (var index = 0; index < a.layout!.blockCount; index++)
-            NfcBlockComparison(
-              index: index,
-              sector: a.layout!.sectorOfBlock(index),
-              role: a.layout!.roleOfBlock(index),
-              source: a.blocks[index],
-              target: b.blocks[index],
-            ),
+      properties: [
+        ...properties,
+        field('UID write capability', null, null),
+        field('CUID / Gen2 verification', null, null),
       ],
+      overallMatch: switch ((
+        structure == NfcMatch.different ||
+            properties.any(
+              (property) => property.match == NfcMatch.different,
+            ) ||
+            blocks.any((block) => block.match == NfcMatch.different),
+        structure == NfcMatch.same &&
+            a.allBlocksReturned &&
+            b.allBlocksReturned &&
+            !a.hasInvalidData &&
+            !b.hasInvalidData &&
+            properties.every((property) => property.match == NfcMatch.same),
+      )) {
+        (true, _) => NfcMatch.different,
+        (_, true) => NfcMatch.same,
+        _ => NfcMatch.unknown,
+      },
+      blocks: blocks,
     );
   }
 
@@ -304,6 +356,7 @@ class NfcTagComparison {
   final NfcReadCoverage sourceCoverage;
   final NfcReadCoverage targetCoverage;
   final NfcMatch structure;
+  final NfcMatch overallMatch;
   final List<NfcPropertyComparison> properties;
   final List<NfcBlockComparison> blocks;
   int get bytesCompared =>

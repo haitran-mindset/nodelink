@@ -399,6 +399,39 @@ class NfcService {
     onFinally: keys.clear,
   );
 
+  /// Writes all 16 manufacturer bytes on cards supporting authenticated block 0
+  /// writes (CUID / Gen2). No proprietary unlock commands are attempted.
+  Future<NfcSessionResult> writeCuidBlock0(
+    Uint8List bytes, {
+    required MifareReadRequest keys,
+  }) {
+    final payload = Uint8List.fromList(bytes);
+    return _runCustomSession(
+      onTag: (snapshot, cancelled) async {
+        final classic = snapshot.mifare;
+        if (classic == null) {
+          throw const NfcReadException(
+            'CUID writing requires a supported Android MIFARE Classic phone and tag.',
+          );
+        }
+        await writeMifareDataBlocks(
+          classic,
+          keys,
+          {0: payload},
+          cancelled: cancelled,
+          allowManufacturerBlock: true,
+        );
+        return NfcSessionResult(
+          tag: snapshot.info,
+          written: true,
+          verified: true,
+          notice: 'Block 0 written and verified. Remove and scan the card again to read its new UID.',
+        );
+      },
+      onFinally: keys.clear,
+    );
+  }
+
   /// Resets a MIFARE Classic tag back to factory blank (all data blocks 0x00
   /// and NXP transport trailer FF..FF / FF 07 80 69 / FF..FF).
   Future<NfcSessionResult> resetClassicToBlank({

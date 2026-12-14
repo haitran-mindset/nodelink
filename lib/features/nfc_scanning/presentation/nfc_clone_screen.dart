@@ -12,6 +12,7 @@ import '../../../shared/widgets/ui_components.dart';
 import '../application/nfc_history_provider.dart';
 import '../data/nfc_history_repository.dart';
 import 'nfc_history_screen.dart';
+import 'nfc_cuid_screen.dart';
 import 'nfc_key_profiles_screen.dart';
 
 enum _CloneStudioMode { clone, blankTester }
@@ -935,6 +936,21 @@ class _NfcCloneScreenState extends ConsumerState<NfcCloneScreen> {
             ),
           ),
         ],
+        OutlinedButton.icon(
+          onPressed:
+              _running || _awaitingNextCard || _testingBlank || _clearingBlank
+              ? null
+              : () => Navigator.of(context).push<void>(
+                  MaterialPageRoute(
+                    builder: (_) => NfcCuidScreen(
+                      sourceScan: _source,
+                      keyProfile: _targetKeyProfile,
+                    ),
+                  ),
+                ),
+          icon: const Icon(Icons.edit_outlined),
+          label: const Text('Change CUID UID'),
+        ),
       ],
     );
   }

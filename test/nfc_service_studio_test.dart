@@ -13,6 +13,7 @@ import 'package:nodelink/core/services/nfc/nfc.dart';
 import 'package:nodelink/core/services/nfc/nfc_tag_inspector.dart';
 import 'package:nodelink/features/nfc_scanning/data/nfc_history_repository.dart';
 import 'package:nodelink/features/nfc_scanning/presentation/nfc_clone_screen.dart';
+import 'package:nodelink/features/nfc_scanning/presentation/nfc_cuid_screen.dart';
 
 import 'support/mock_nfc_manager.dart';
 
@@ -428,6 +429,325 @@ void main() {
       expect(result.memory!.sectorsRead, 16);
       expect(result.memory!.blocksRead, 64);
       expect(result.notice, isNull);
+    });
+
+    test('CUID service writes and verifies block 0', () async {
+      final manager = MockNfcAdapter();
+      final tag = _InMemoryClassicTag();
+      final service = NfcService(
+        manager: manager,
+        inspectTag: (_) => NfcTagSnapshot(
+          info: const NfcTagInfo(
+            type: 'MIFARE Classic',
+            technologies: ['MifareClassic'],
+            ndefAvailable: false,
+          ),
+          mifare: tag,
+        ),
+      );
+      final bytes = Uint8List.fromList(List.generate(16, (i) => i));
+      final future = service.writeCuidBlock0(
+        bytes,
+        keys: MifareReadRequest.factoryDefault(),
+      );
+      await manager.started.future;
+      manager.discovered!(const NfcTag(data: {}));
+      final result = await future;
+      expect(result.written, isTrue);
+      expect(result.verified, isTrue);
+      expect(tag.memory[0], bytes);
+    });
+
+    NfcSessionResult cuidScan({
+      bool read = true,
+      String? uid = '00:01:02:03',
+    }) => NfcSessionResult(
+      tag: NfcTagInfo(
+        type: 'MIFARE Classic',
+        uid: uid,
+        technologies: const ['MifareClassic'],
+        ndefAvailable: false,
+      ),
+      memory: NfcMemoryDump(
+        totalSectors: 16,
+        sectors: [
+          NfcMemorySector(
+            index: 0,
+            status: read ? NfcSectorStatus.read : NfcSectorStatus.partial,
+            blocks: [
+              read
+                  ? NfcMemoryBlock(0, List.generate(16, (i) => i))
+                  : const NfcMemoryBlock.unread(0),
+            ],
+          ),
+        ],
+      ),
+    );
+
+    testWidgets(
+      'CUID editor starts with read action when no complete block exists',
+      (tester) async {
+        await tester.pumpWidget(
+          ProviderScope(
+            child: MaterialApp(
+              home: NfcCuidScreen(sourceScan: cuidScan(read: false)),
+            ),
+          ),
+        );
+        expect(find.text('Read card'), findsOneWidget);
+        expect(find.byKey(const ValueKey('cuid-uid')), findsNothing);
+        expect(find.text('Write and verify card'), findsNothing);
+        expect(
+          find.byKey(const ValueKey('cuid-key')).hitTestable(),
+          findsNothing,
+        );
+      },
+    );
+
+    testWidgets('CUID editor prefills UID and keeps key settings collapsed', (
+      tester,
+    ) async {
+      final profile = MifareKeyProfile(
+        id: 'test',
+        name: 'Test',
+        sectorKeys: [
+          const MifareSectorKeyEntry(
+            sector: 0,
+            keyHex: 'AABBCCDDEEFF',
+            keyType: MifareKeyType.b,
+          ),
+        ],
+      );
+      await tester.pumpWidget(
+        ProviderScope(
+          child: MaterialApp(
+            home: NfcCuidScreen(sourceScan: cuidScan(), keyProfile: profile),
+          ),
+        ),
+      );
+      await tester.scrollUntilVisible(
+        find.byKey(const ValueKey('cuid-uid')),
+        150,
+        scrollable: find.byType(Scrollable).first,
+      );
+      expect(
+        tester
+            .widget<TextField>(find.byKey(const ValueKey('cuid-uid')))
+            .controller!
+            .text,
+        '00 01 02 03',
+      );
+      expect(find.byKey(const ValueKey('cuid-block')), findsNothing);
+      await tester.ensureVisible(find.text('Card connection'));
+      await tester.tap(find.text('Card connection'));
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<TextField>(find.byKey(const ValueKey('cuid-key')))
+            .controller!
+            .text,
+        'AABBCCDDEEFF',
+      );
+      expect(
+        tester
+            .widget<SegmentedButton<MifareKeyType>>(
+              find.byType(SegmentedButton<MifareKeyType>),
+            )
+            .selected,
+        {MifareKeyType.b},
+      );
+    });
+
+    testWidgets('CUID UID editing updates BCC and preserves remaining bytes', (
+      tester,
+    ) async {
+      final manager = MockNfcAdapter();
+      final tag = _InMemoryClassicTag();
+      final service = NfcService(
+        manager: manager,
+        inspectTag: (_) => NfcTagSnapshot(info: cuidScan().tag, mifare: tag),
+      );
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [nfcProvider.overrideWithValue(service)],
+          child: MaterialApp(home: NfcCuidScreen(sourceScan: cuidScan())),
+        ),
+      );
+      await tester.scrollUntilVisible(
+        find.byKey(const ValueKey('cuid-uid')),
+        150,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('cuid-uid')),
+        '11 22 33 44',
+      );
+      await tester.scrollUntilVisible(
+        find.text('Write and verify card'),
+        150,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.tap(find.text('Write and verify card'));
+      await tester.pump();
+      await manager.started.future;
+      manager.discovered!(const NfcTag(data: {}));
+      await tester.pumpAndSettle();
+      expect(tag.memory[0], [
+        0x11,
+        0x22,
+        0x33,
+        0x44,
+        0x44,
+        ...List.generate(11, (i) => i + 5),
+      ]);
+      await tester.scrollUntilVisible(
+        find.textContaining('Card written and verified'),
+        150,
+        scrollable: find.byType(Scrollable).first,
+      );
+      expect(find.textContaining('Card written and verified'), findsOneWidget);
+    });
+
+    testWidgets('CUID read action fills UID on a mobile viewport', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final manager = MockNfcAdapter();
+      final tag = _InMemoryClassicTag();
+      tag.memory[0] = Uint8List.fromList(List.generate(16, (i) => i));
+      final service = NfcService(
+        manager: manager,
+        inspectTag: (_) => NfcTagSnapshot(info: cuidScan().tag, mifare: tag),
+      );
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [nfcProvider.overrideWithValue(service)],
+          child: const MaterialApp(home: NfcCuidScreen()),
+        ),
+      );
+      await tester.tap(find.text('Read card'));
+      await tester.pump();
+      await manager.started.future;
+      manager.discovered!(const NfcTag(data: {}));
+      await tester.pumpAndSettle();
+      await tester.scrollUntilVisible(
+        find.byKey(const ValueKey('cuid-uid')),
+        150,
+        scrollable: find.byType(Scrollable).first,
+      );
+      expect(
+        tester
+            .widget<TextField>(find.byKey(const ValueKey('cuid-uid')))
+            .controller!
+            .text,
+        '00 01 02 03',
+      );
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('CUID editor disables writing for invalid UID', (tester) async {
+      await tester.pumpWidget(
+        ProviderScope(
+          child: MaterialApp(home: NfcCuidScreen(sourceScan: cuidScan())),
+        ),
+      );
+      await tester.scrollUntilVisible(
+        find.byKey(const ValueKey('cuid-uid')),
+        150,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.enterText(find.byKey(const ValueKey('cuid-uid')), 'GG');
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Enter 8 HEX characters'), findsOneWidget);
+      await tester.scrollUntilVisible(
+        find.text('Write and verify card'),
+        150,
+        scrollable: find.byType(Scrollable).first,
+      );
+      expect(
+        tester
+            .widget<FilledButton>(
+              find.widgetWithText(FilledButton, 'Write and verify card'),
+            )
+            .onPressed,
+        isNull,
+      );
+    });
+
+    testWidgets(
+      'CUID unknown layout uses raw editor and rejects empty bytes without hiding editor',
+      (tester) async {
+        await tester.pumpWidget(
+          ProviderScope(
+            child: MaterialApp(
+              home: NfcCuidScreen(sourceScan: cuidScan(uid: null)),
+            ),
+          ),
+        );
+        await tester.scrollUntilVisible(
+          find.byKey(const ValueKey('cuid-block')),
+          150,
+          scrollable: find.byType(Scrollable).first,
+        );
+        expect(find.byKey(const ValueKey('cuid-uid')), findsNothing);
+        await tester.enterText(find.byKey(const ValueKey('cuid-block')), '');
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('cuid-block')), findsOneWidget);
+        expect(find.text('Enter exactly 16 HEX bytes.'), findsOneWidget);
+      },
+    );
+
+    test('explicit CUID write preserves all 16 supplied bytes', () async {
+      final tag = _InMemoryClassicTag();
+      final payload = Uint8List.fromList(List.generate(16, (i) => 255 - i));
+      expect(
+        await writeMifareDataBlocks(
+          tag,
+          MifareReadRequest.factoryDefault(),
+          {0: payload},
+          cancelled: () => false,
+          allowManufacturerBlock: true,
+        ),
+        1,
+      );
+      expect(tag.memory[0], payload);
+      expect(tag.writtenBlocks, {0});
+    });
+
+    test('CUID opt-in still rejects trailers, invalid length, wrong key and cancellation', () async {
+      for (final block in [3, 7, 127, 143]) {
+        final tag = _InMemoryClassicTag();
+        await expectLater(
+          writeMifareDataBlocks(
+            tag,
+            MifareReadRequest.factoryDefault(),
+            {block: Uint8List(16)},
+            cancelled: () => false,
+            allowManufacturerBlock: true,
+          ),
+          throwsA(isA<NfcReadException>()),
+        );
+        expect(tag.writtenBlocks, isEmpty);
+      }
+      for (final scenario in ['length', 'key', 'cancel']) {
+        final tag = _InMemoryClassicTag();
+        await expectLater(
+          writeMifareDataBlocks(
+            tag,
+            MifareReadRequest.fromHex(
+              scenario == 'key' ? '000000000000' : 'FFFFFFFFFFFF',
+            ),
+            {0: Uint8List(scenario == 'length' ? 15 : 16)},
+            cancelled: () => scenario == 'cancel',
+            allowManufacturerBlock: true,
+          ),
+          throwsA(isA<NfcReadException>()),
+        );
+        expect(tag.writtenBlocks, isEmpty);
+      }
     });
 
     test(

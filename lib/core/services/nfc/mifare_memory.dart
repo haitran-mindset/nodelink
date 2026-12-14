@@ -166,7 +166,7 @@ Map<int, Uint8List> extractWritableClassicDataBlocks(NfcMemoryDump memory) {
   return result;
 }
 
-/// Writes MIFARE Classic **data blocks only** (never block 0 or sector trailers)
+/// Writes Classic data blocks; manufacturer writes require explicit opt-in.
 /// and verifies every written block by reading it back.
 Future<int> writeMifareDataBlocks(
   MifareMemoryReader reader,
@@ -174,6 +174,7 @@ Future<int> writeMifareDataBlocks(
   Map<int, Uint8List> blocks, {
   required bool Function() cancelled,
   bool verify = true,
+  bool allowManufacturerBlock = false,
 }) async {
   void checkCancelled() {
     if (cancelled()) {
@@ -189,7 +190,8 @@ Future<int> writeMifareDataBlocks(
       if (entry.key < 0 || entry.key >= reader.blockCount) {
         throw NfcReadException('Block ${entry.key} is out of range.');
       }
-      if (isProtectedMifareBlock(entry.key)) {
+      if (isProtectedMifareBlock(entry.key) &&
+          !(entry.key == 0 && allowManufacturerBlock)) {
         throw NfcReadException(
           'Block ${entry.key} is protected (manufacturer or sector trailer) '
           'and cannot be overwritten safely.',
@@ -226,14 +228,17 @@ Future<int> writeMifareDataBlocks(
         currentSector = sector;
       }
 
+      checkCancelled();
       final payload = Uint8List.fromList(blocks[blockIndex]!);
       await reader
           .writeBlock(blockIndex, payload)
           .timeout(const Duration(seconds: 3));
+      checkCancelled();
       if (verify) {
         final readBack = await reader
             .readBlock(blockIndex)
             .timeout(const Duration(seconds: 3));
+        checkCancelled();
         if (!listEquals(readBack, payload)) {
           throw NfcReadException(
             'Verification failed on block $blockIndex after writing.',
