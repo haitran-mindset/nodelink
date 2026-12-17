@@ -41,6 +41,7 @@ class NfcWriterFormState extends State<NfcWriterForm> {
   final _website = TextEditingController();
   final _language = TextEditingController(text: 'en');
   final _mime = TextEditingController(text: 'application/octet-stream');
+  bool _showPassword = false;
   String? _error;
   NdefMessage? _preview;
 
@@ -64,7 +65,12 @@ class NfcWriterFormState extends State<NfcWriterForm> {
 
   void clearSensitiveInput() {
     _password.clear();
-    if (mounted) setState(() => _preview = null);
+    if (mounted) {
+      setState(() {
+        _showPassword = false;
+        _preview = null;
+      });
+    }
   }
 
   NdefMessage? validateMessage() {
@@ -135,7 +141,7 @@ class NfcWriterFormState extends State<NfcWriterForm> {
     child: TextField(
       controller: controller,
       enabled: !widget.busy,
-      obscureText: secret,
+      obscureText: secret && !_showPassword,
       minLines: multiline ? 3 : 1,
       maxLines: multiline ? 8 : 1,
       autocorrect: false,
@@ -147,6 +153,19 @@ class NfcWriterFormState extends State<NfcWriterForm> {
       decoration: InputDecoration(
         labelText: label,
         alignLabelWithHint: multiline,
+        suffixIcon: secret
+            ? IconButton(
+                tooltip: _showPassword ? 'Hide password' : 'Show password',
+                onPressed: widget.busy
+                    ? null
+                    : () => setState(() => _showPassword = !_showPassword),
+                icon: Icon(
+                  _showPassword
+                      ? Icons.visibility_off_outlined
+                      : Icons.visibility_outlined,
+                ),
+              )
+            : null,
       ),
     ),
   );
@@ -170,6 +189,7 @@ class NfcWriterFormState extends State<NfcWriterForm> {
                   _format = value;
                   _value.clear();
                   _password.clear();
+                  _showPassword = false;
                   _phone.clear();
                   _email.clear();
                   _organization.clear();
@@ -248,6 +268,7 @@ class NfcWriterFormState extends State<NfcWriterForm> {
                     setState(() {
                       _security = value;
                       _password.clear();
+                      _showPassword = false;
                       _preview = null;
                       _error = null;
                     });

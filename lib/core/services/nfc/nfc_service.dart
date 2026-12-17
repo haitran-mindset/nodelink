@@ -44,6 +44,11 @@ class NfcService {
       throw const NfcReadException('An NDEF message must contain a record.');
     }
 
+    final operation = write != null
+        ? 'write NDEF'
+        : mifare != null
+        ? 'read Classic memory'
+        : 'read tag';
     final writeMessage = write == null
         ? null
         : NdefMessage(
@@ -72,7 +77,12 @@ class NfcService {
     NfcSessionResult? unverifiedWrite;
 
     try {
-      if (await manager.checkAvailability() != NfcAvailability.enabled) {
+      if (kDebugMode) debugPrint('[NFC] $operation: starting');
+      final availability = await manager.checkAvailability();
+      if (kDebugMode) {
+        debugPrint('[NFC] $operation: adapter=${availability.name}');
+      }
+      if (availability != NfcAvailability.enabled) {
         throw const NfcReadException(
           'NFC is unavailable. Check device support and NFC settings.',
         );
@@ -82,6 +92,9 @@ class NfcService {
       await manager.startSession(
         pollingOptions: {NfcPollingOption.iso14443, NfcPollingOption.iso15693},
         onSessionErrorIos: (error) {
+          if (kDebugMode && !completion.isCompleted) {
+            debugPrint('[NFC] $operation: iOS session error');
+          }
           if (completion.isCompleted) return;
           final written = unverifiedWrite;
           if (written != null) {
@@ -95,6 +108,7 @@ class NfcService {
         onDiscovered: (tag) async {
           if (reading || completion.isCompleted) return;
           reading = true;
+          if (kDebugMode) debugPrint('[NFC] $operation: tag detected');
           try {
             final result = await _readTag(
               tag,
@@ -113,9 +127,10 @@ class NfcService {
           }
         },
       );
-      return await completion.future.timeout(
+      final result = await completion.future.timeout(
         timeout,
         onTimeout: () {
+          if (kDebugMode) debugPrint('[NFC] $operation: timed out');
           final written = unverifiedWrite;
           if (written != null) {
             if (!completion.isCompleted) completion.complete(written);
@@ -128,6 +143,13 @@ class NfcService {
           throw error;
         },
       );
+      _logOutcome(operation, result);
+      return result;
+    } catch (error) {
+      if (kDebugMode) {
+        debugPrint('[NFC] $operation: failed (${error.runtimeType})');
+      }
+      rethrow;
     } finally {
       mifare?.clear();
       try {
@@ -304,6 +326,7 @@ class NfcService {
   Future<void> cancel() async {
     final pending = _pending;
     if (pending != null && !pending.isCompleted) {
+      if (kDebugMode) debugPrint('[NFC] Cancel requested');
       pending.completeError(
         const NfcReadException('The NFC session was cancelled.'),
       );
@@ -328,6 +351,7 @@ class NfcService {
     bool verifyAfterWrite = false,
     Set<String> rejectUids = const {},
   }) => _runCustomSession(
+    operation: 'write NDEF copy',
     onTag: (snapshot, cancelled) async {
       _checkRejectedUid(snapshot.info, rejectUids);
       final ndef = snapshot.ndef;
@@ -396,6 +420,7 @@ class NfcService {
     bool verify = true,
     Set<String> rejectUids = const {},
   }) => _runCustomSession(
+    operation: 'write Classic blocks',
     onTag: (snapshot, cancelled) async {
       _checkRejectedUid(snapshot.info, rejectUids);
       final classic = snapshot.mifare;
@@ -426,6 +451,7 @@ class NfcService {
 
   /// Identifies the target without reading or writing its memory.
   Future<NfcSessionResult> identifyCuidTarget() => _runCustomSession(
+    operation: 'identify CUID target',
     onTag: (snapshot, _) async {
       if (snapshot.mifare == null) {
         throw const NfcReadException(
@@ -448,6 +474,7 @@ class NfcService {
   }) {
     final payload = Uint8List.fromList(bytes);
     return _runCustomSession(
+      operation: 'write CUID block 0',
       onTag: (snapshot, cancelled) async {
         final classic = snapshot.mifare;
         if (classic == null) {
@@ -484,6 +511,7 @@ class NfcService {
   Future<NfcSessionResult> resetClassicToBlank({
     MifareReadRequest? keys,
   }) => _runCustomSession(
+    operation: 'reset Classic card',
     onTag: (snapshot, cancelled) async {
       final classic = snapshot.mifare;
       if (classic == null) {
@@ -512,6 +540,7 @@ class NfcService {
   /// Erases a writable NDEF tag (NTAG213/215/216, Ultralight, etc.) by writing
   /// a standard NFC Forum empty NDEF record.
   Future<NfcSessionResult> eraseNdefTag() => _runCustomSession(
+    operation: 'erase NDEF',
     onTag: (snapshot, cancelled) async {
       final ndef = snapshot.ndef;
       if (ndef == null) {
@@ -551,6 +580,7 @@ class NfcService {
   Future<NfcSessionResult> clearCardToBlank({
     MifareReadRequest? keys,
   }) => _runCustomSession(
+    operation: 'clear card',
     onTag: (snapshot, cancelled) async {
       final classic = snapshot.mifare;
       if (classic != null) {
@@ -607,6 +637,7 @@ class NfcService {
   }) async {
     Map<int, Uint8List> captured = const {};
     final result = await _runCustomSession(
+      operation: 'read Ultralight pages',
       onTag: (snapshot, cancelled) async {
         final ultralight = snapshot.ultralight;
         if (ultralight == null) {
@@ -634,6 +665,7 @@ class NfcService {
     Map<int, Uint8List> pages, {
     bool verify = true,
   }) => _runCustomSession(
+    operation: 'write Ultralight pages',
     onTag: (snapshot, cancelled) async {
       final ultralight = snapshot.ultralight;
       if (ultralight == null) {
@@ -658,7 +690,28 @@ class NfcService {
     },
   );
 
+  void _logOutcome(String operation, NfcSessionResult result) {
+    if (!kDebugMode) return;
+    debugPrint(
+      '[NFC] $operation: completed '
+      '(NDEF records=${result.records.length}, blocks read=${result.memory?.blocksRead ?? 0}, '
+      'written=${result.written}, verified=${result.verified}, formatted=${result.formatted})',
+    );
+    if (result.memory case final memory?) {
+      final failed = memory.sectors
+          .where(
+            (sector) => sector.status == NfcSectorStatus.authenticationFailed,
+          )
+          .length;
+      debugPrint(
+        '[NFC] $operation: sectors read=${memory.sectorsRead}/${memory.totalSectors}, '
+        'authentication failures=$failed',
+      );
+    }
+  }
+
   Future<NfcSessionResult> _runCustomSession({
+    required String operation,
     required Future<NfcSessionResult> Function(
       NfcTagSnapshot snapshot,
       bool Function() cancelled,
@@ -682,7 +735,12 @@ class NfcService {
     var started = false;
     var reading = false;
     try {
-      if (await manager.checkAvailability() != NfcAvailability.enabled) {
+      if (kDebugMode) debugPrint('[NFC] $operation: starting');
+      final availability = await manager.checkAvailability();
+      if (kDebugMode) {
+        debugPrint('[NFC] $operation: adapter=${availability.name}');
+      }
+      if (availability != NfcAvailability.enabled) {
         throw const NfcReadException(
           'NFC is unavailable. Check device support and NFC settings.',
         );
@@ -692,6 +750,9 @@ class NfcService {
       await manager.startSession(
         pollingOptions: {NfcPollingOption.iso14443, NfcPollingOption.iso15693},
         onSessionErrorIos: (error) {
+          if (kDebugMode && !completion.isCompleted) {
+            debugPrint('[NFC] $operation: iOS session error');
+          }
           if (!completion.isCompleted) {
             completion.completeError(
               NfcReadException('The NFC session ended: ${error.message}'),
@@ -701,6 +762,7 @@ class NfcService {
         onDiscovered: (tag) async {
           if (reading || completion.isCompleted) return;
           reading = true;
+          if (kDebugMode) debugPrint('[NFC] $operation: tag detected');
           try {
             final snapshot = _inspectTag(tag);
             final result = await onTag(
@@ -715,9 +777,10 @@ class NfcService {
           }
         },
       );
-      return await completion.future.timeout(
+      final result = await completion.future.timeout(
         timeout,
         onTimeout: () {
+          if (kDebugMode) debugPrint('[NFC] $operation: timed out');
           const error = NfcReadException(
             'The NFC session timed out. Keep the tag close and try again.',
           );
@@ -725,6 +788,13 @@ class NfcService {
           throw error;
         },
       );
+      _logOutcome(operation, result);
+      return result;
+    } catch (error) {
+      if (kDebugMode) {
+        debugPrint('[NFC] $operation: failed (${error.runtimeType})');
+      }
+      rethrow;
     } finally {
       onFinally?.call();
       try {

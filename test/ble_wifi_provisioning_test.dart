@@ -9,6 +9,8 @@ import 'package:nodelink/app/providers.dart';
 import 'package:nodelink/core/services/ble/ble_models.dart';
 import 'package:nodelink/core/services/ble/ble_service.dart';
 import 'package:nodelink/core/services/ble/ble_wifi_provisioning.dart';
+import 'package:nodelink/core/services/ble/esp_wifi_device_info.dart';
+import 'package:nodelink/core/services/ble/esp_wifi_transport.dart';
 import 'package:nodelink/features/ble_pairing/presentation/ble_wifi_provision_screen.dart';
 import 'package:nodelink/features/ble_pairing/presentation/device_screen.dart';
 import 'package:nodelink/features/ble_pairing/presentation/iot_wifi_setup_screen.dart';
@@ -23,6 +25,7 @@ class _ProvisionMockBleAdapter extends MockBleAdapter {
   List<int>? autoReplyOnWrite;
   List<BluetoothService> deviceServices = [];
   int securityVersion = 1;
+  bool failHandshakeTransport = false;
 
   @override
   Future<List<int>> read(BluetoothCharacteristic characteristic) async {
@@ -52,6 +55,9 @@ class _ProvisionMockBleAdapter extends MockBleAdapter {
     List<int> bytes, {
     bool withResponse = true,
   }) async {
+    if (failHandshakeTransport && characteristic.uuid == Guid('ff51')) {
+      throw Exception('Simulated GATT write failure');
+    }
     writtenChunks.add(List<int>.from(bytes));
     if (autoReplyOnWrite != null) {
       scheduleMicrotask(() {
@@ -116,6 +122,7 @@ BluetoothService _fakeEspService() {
         ('ff51', 'prov-session'),
         ('ff52', 'prov-config'),
         ('ff53', 'prov-scan'),
+        ('ff54', 'custom-info'),
       ])
         _FakeCharacteristic(
           serviceUuid: serviceUuid,
@@ -180,6 +187,107 @@ BluetoothService _fakeNusService() {
 }
 
 void main() {
+  test(
+    'ESP-IDF discovery exposes optional device information endpoint',
+    () async {
+      final adapter = _ProvisionMockBleAdapter();
+      final ble = BleService(adapter);
+      addTearDown(() async {
+        await ble.dispose();
+        await adapter.dispose();
+      });
+
+      final transport = await EspWifiTransport.discover(
+        ble,
+        'esp32-1',
+        [_fakeEspService()],
+      );
+      expect(transport.endpoints, contains(EspWifiDeviceInfo.endpoint));
+      expect(adapter.writtenChunks, isEmpty);
+      await transport.disconnect();
+    },
+  );
+
+  test(
+    'ESP-IDF device information preserves field names and hides credentials',
+    () {
+      final info = EspWifiDeviceInfo.parse(
+        utf8.encode(
+          jsonEncode({
+            'model': ' Smart Hub ',
+            'firmware_version': '1.4.2',
+            'serialNumber': 'AB1234',
+            'hardware_version': 'rev B',
+            'password': 'ignored',
+          }),
+        ),
+      );
+      expect(info?.details, [
+        (label: 'model', value: ' Smart Hub '),
+        (label: 'firmware_version', value: '1.4.2'),
+        (label: 'serialNumber', value: 'AB1234'),
+        (label: 'hardware_version', value: 'rev B'),
+      ]);
+    },
+  );
+
+  test('ESP-IDF device information displays firmware-specific fields', () {
+    final info = EspWifiDeviceInfo.parse(
+      utf8.encode(
+        jsonEncode({
+          'board': 'ESP32-C3',
+          'uptime': 60,
+          'capabilities': {
+            'wifi': true,
+            'ports': ['USB', 'UART'],
+            'apiToken': 'hidden',
+          },
+          'credentials': {'username': 'hidden'},
+        }),
+      ),
+    );
+
+    expect(info?.details, [
+      (label: 'board', value: 'ESP32-C3'),
+      (label: 'uptime', value: '60'),
+      (label: 'capabilities · wifi', value: 'true'),
+      (label: 'capabilities · ports · 1', value: 'USB'),
+      (label: 'capabilities · ports · 2', value: 'UART'),
+    ]);
+  });
+
+  test('ESP-IDF device information accepts a C string terminator', () {
+    final payload = utf8.encode('{"model":"Smart Hub"}');
+    expect(EspWifiDeviceInfo.parse([...payload, 0])?.details, [
+      (label: 'model', value: 'Smart Hub'),
+    ]);
+    expect(
+      EspWifiDeviceInfo.parse([...payload.take(4), 0, ...payload.skip(4)]),
+      isNull,
+    );
+  });
+
+  test(
+    'ESP-IDF device information is optional and ignores unusable replies',
+    () {
+      expect(EspWifiDeviceInfo.parse(utf8.encode('not JSON')), isNull);
+      expect(EspWifiDeviceInfo.parse([255]), isNull);
+      expect(EspWifiDeviceInfo.parse(utf8.encode('[]')), isNull);
+      expect(
+        EspWifiDeviceInfo.parse(
+          utf8.encode(
+            jsonEncode({
+              'model': ' ',
+              'firmwareVersion': null,
+              'serialNumber': ' ',
+            }),
+          ),
+        ),
+        isNull,
+      );
+    },
+  );
+
   testWidgets(
     'UART Wi-Fi configuration remains under Advanced setup',
     (
@@ -278,6 +386,17 @@ void main() {
         );
         final verify = find.widgetWithText(FilledButton, 'Verify setup code');
         expect(tester.widget<FilledButton>(verify).onPressed, isNull);
+        if (security == 1) {
+          adapter.failHandshakeTransport = true;
+          await tester.enterText(code, 'test-code');
+          await tester.pump();
+          await tester.tap(verify);
+          await tester.pumpAndSettle();
+          expect(
+            find.textContaining('Bluetooth could not exchange setup data'),
+            findsOneWidget,
+          );
+        }
       }
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.runAsync(() => Future<void>.delayed(Duration.zero));

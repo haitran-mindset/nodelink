@@ -8,6 +8,7 @@ import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../app/providers.dart';
+import '../../../core/services/ble/esp_wifi_device_info.dart';
 import '../../../core/services/ble/esp_wifi_transport.dart';
 import '../../../shared/widgets/page_frame.dart';
 import '../../../shared/widgets/ui_components.dart';
@@ -33,6 +34,7 @@ class _IotWifiSetupScreenState extends ConsumerState<IotWifiSetupScreen> {
   final _username = TextEditingController();
   EspWifiTransport? _transport;
   DeviceInfo? _info;
+  EspWifiDeviceInfo? _deviceInfo;
   EspSession? _session;
   List<WifiNetwork> _networks = const [];
   WifiConnected? _connected;
@@ -67,13 +69,32 @@ class _IotWifiSetupScreenState extends ConsumerState<IotWifiSetupScreen> {
       _working = label;
       _error = null;
     });
+    if (kDebugMode) debugPrint('[Wi-Fi setup] $label');
     try {
       await action();
     } catch (error) {
       if (!mounted) return;
+      final status = switch (error) {
+        ProvStatusException(:final status) => status,
+        HandshakeFailed(:final status) => status,
+        _ => null,
+      };
+      if (kDebugMode) {
+        final cause = error is TransportException ? error.cause : error;
+        final bleCode = cause is FlutterBluePlusException
+            ? ' ${cause.function} code=${cause.code}'
+            : '';
+        debugPrint(
+          'ESP-IDF setup: $_working ${error.runtimeType}'
+          '${status == null ? '' : ' status=${status.name}'}'
+          '${cause is TimeoutException ? ' timeout' : ''}$bleCode',
+        );
+      }
       if (error is TransportException ||
           error is DeviceDisconnected ||
-          error is CryptoException) {
+          error is CryptoException ||
+          status == ProvStatus.invalidSession ||
+          status == ProvStatus.cryptoError) {
         _session = null;
       }
       setState(() {
@@ -81,6 +102,18 @@ class _IotWifiSetupScreenState extends ConsumerState<IotWifiSetupScreen> {
           PopMismatch() => 'Check the setup code and try again.',
           DeviceDisconnected() =>
             'Bluetooth disconnected. Reconnect the device and try again.',
+          TransportException(cause: TimeoutException()) || TimeoutException() => 'The device did not respond over Bluetooth. Keep it nearby and try again.',
+          TransportException() => 'Bluetooth could not exchange setup data with the device. Try again.',
+          CryptoException() => 'The secure setup session could not continue. Verify the setup code again.',
+          ProvStatusException(
+            status: ProvStatus.invalidSession || ProvStatus.cryptoError,
+          ) =>
+            'The secure setup session ended. Verify the setup code again.',
+          ProvStatusException(status: ProvStatus.invalidArgument) => 'The device rejected the setup request. Check the Wi-Fi details and try again.',
+          ProvStatusException(:final status) =>
+            'The device rejected the setup request (${status.name}).',
+          HandshakeFailed() =>
+            'The device could not establish a secure setup session.',
           UnsupportedCapability() =>
             'The device does not offer supported Wi-Fi provisioning.',
           FormatException() => error.message,
@@ -107,6 +140,7 @@ class _IotWifiSetupScreenState extends ConsumerState<IotWifiSetupScreen> {
     }
     final info = await transport.readInfo();
     if (!mounted) return;
+    if (kDebugMode) debugPrint('[Wi-Fi setup] Security scheme: ${info.secVer}');
     if (info.secVer != 1 && info.secVer != 2) {
       throw const FormatException(
         'This device does not offer a supported encrypted setup session.',
@@ -127,10 +161,36 @@ class _IotWifiSetupScreenState extends ConsumerState<IotWifiSetupScreen> {
         : _needsCode
         ? ProvCredentials.pop(_code.text)
         : const ProvCredentials.none();
-    final session = await EspSession.open(
-      _transport!,
-      credentials: credentials,
-    );
+    final transport = _transport!;
+    var session = await EspSession.open(transport, credentials: credentials);
+    if (!mounted) return;
+    if (kDebugMode) debugPrint('[Wi-Fi setup] Secure session established');
+
+    EspWifiDeviceInfo? deviceInfo;
+    try {
+      deviceInfo = await EspWifiDeviceInfo.read(session);
+      if (kDebugMode) {
+        if (!session.endpoints.contains(EspWifiDeviceInfo.endpoint)) {
+          debugPrint('ESP-IDF custom-info: endpoint not found.');
+        } else if (deviceInfo == null) {
+          debugPrint(
+            'ESP-IDF custom-info: response has no displayable JSON fields.',
+          );
+        } else {
+          debugPrint('ESP-IDF custom-info: device information received.');
+        }
+      }
+    } on ProvException catch (error) {
+      if (kDebugMode) {
+        debugPrint(
+          'ESP-IDF custom-info: request failed (${error.runtimeType}).',
+        );
+      }
+      if (!mounted) return;
+      if (error is DeviceDisconnected) rethrow;
+      // A failed encrypted request can leave the session cipher out of sync.
+      session = await EspSession.open(transport, credentials: credentials);
+    }
     if (!mounted) return;
     _code.clear();
     _showCode = false;
@@ -138,6 +198,7 @@ class _IotWifiSetupScreenState extends ConsumerState<IotWifiSetupScreen> {
     _resetFailedAttempt = false;
     _networks = const [];
     setState(() {
+      _deviceInfo = deviceInfo;
       _session = session;
       if (_canScan) _working = 'Scanning for Wi-Fi networks…';
     });
@@ -147,6 +208,9 @@ class _IotWifiSetupScreenState extends ConsumerState<IotWifiSetupScreen> {
   Future<void> _loadNetworks(EspSession session) async {
     final networks = await session.wifi.scan();
     if (!mounted) return;
+    if (kDebugMode) {
+      debugPrint('[Wi-Fi setup] Scan completed: ${networks.length} networks');
+    }
     setState(() => _networks = networks);
   }
 
@@ -182,6 +246,12 @@ class _IotWifiSetupScreenState extends ConsumerState<IotWifiSetupScreen> {
           passphrase: password,
         )) {
           if (!mounted) return;
+          if (kDebugMode) {
+            final outcome = state is WifiFailed
+                ? state.reason.name
+                : state.runtimeType;
+            debugPrint('[Wi-Fi setup] Join: $outcome');
+          }
           if (state is WifiConnected) {
             setState(() => _connected = state);
             return;
@@ -215,7 +285,10 @@ class _IotWifiSetupScreenState extends ConsumerState<IotWifiSetupScreen> {
     return PageFrame(
       title: 'Set up Wi-Fi',
       children: [
-        if (widget.deviceName.isNotEmpty) SectionTitle(widget.deviceName),
+        if (_deviceInfo case final info?)
+          _DeviceInformationCard(info: info, deviceName: widget.deviceName)
+        else if (widget.deviceName.isNotEmpty)
+          SectionTitle(widget.deviceName),
         if (_error case final error?) InfoNotice(message: error, isError: true),
         if (_working case final message?) ...[
           Text(message),
@@ -341,6 +414,53 @@ class _IotWifiSetupScreenState extends ConsumerState<IotWifiSetupScreen> {
   }
 }
 
+class _DeviceInformationCard extends StatelessWidget {
+  const _DeviceInformationCard({required this.info, required this.deviceName});
+
+  final EspWifiDeviceInfo info;
+  final String deviceName;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+
+    return Card(
+      color: colors.primaryContainer,
+      clipBehavior: Clip.antiAlias,
+      child: ExpansionTile(
+        leading: Icon(Icons.memory_rounded, color: colors.onPrimaryContainer),
+        title: Text('Device information', style: theme.textTheme.titleMedium),
+        subtitle: deviceName.isEmpty ? null : Text(deviceName),
+        textColor: colors.onPrimaryContainer,
+        collapsedTextColor: colors.onPrimaryContainer,
+        iconColor: colors.onPrimaryContainer,
+        collapsedIconColor: colors.onPrimaryContainer,
+        shape: const Border(),
+        collapsedShape: const Border(),
+        childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+        children: [
+          DecoratedBox(
+            decoration: BoxDecoration(
+              color: colors.surfaceContainerLow,
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              child: Column(
+                children: [
+                  for (final detail in info.details)
+                    DetailRow(label: detail.label, value: detail.value),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _WifiCredentialsSheet extends StatefulWidget {
   const _WifiCredentialsSheet({this.network});
 
@@ -354,6 +474,7 @@ class _WifiCredentialsSheetState extends State<_WifiCredentialsSheet> {
   final _ssid = TextEditingController();
   final _password = TextEditingController();
   final _form = GlobalKey<FormState>();
+  bool _showPassword = false;
 
   @override
   void dispose() {
@@ -418,11 +539,23 @@ class _WifiCredentialsSheetState extends State<_WifiCredentialsSheet> {
                         ),
                       TextFormField(
                         controller: _password,
-                        obscureText: true,
+                        obscureText: !_showPassword,
                         autocorrect: false,
                         enableSuggestions: false,
                         decoration: InputDecoration(
                           labelText: 'Wi-Fi password',
+                          suffixIcon: IconButton(
+                            tooltip: _showPassword
+                                ? 'Hide password'
+                                : 'Show password',
+                            onPressed: () =>
+                                setState(() => _showPassword = !_showPassword),
+                            icon: Icon(
+                              _showPassword
+                                  ? Icons.visibility_off_outlined
+                                  : Icons.visibility_outlined,
+                            ),
+                          ),
                           helperText: network == null
                               ? 'Leave blank for an open network.'
                               : null,

@@ -224,10 +224,18 @@ void main() {
       expect(message!.records, hasLength(1));
       expect(find.text('NDEF preview'), findsOneWidget);
       if (format == 'Wi-Fi') {
-        final password = tester.widget<TextField>(field('Wi-Fi password'));
-        expect(password.obscureText, isTrue);
+        final password = field('Wi-Fi password');
+        expect(tester.widget<TextField>(password).obscureText, isTrue);
+        await reveal(tester, find.byTooltip('Show password'));
+        await tester.tap(find.byTooltip('Show password'));
+        await tester.pump();
+        expect(tester.widget<TextField>(password).obscureText, isFalse);
+        expect(tester.widget<TextField>(password).controller!.text, '12345678');
+        await tester.tap(find.byTooltip('Hide password'));
+        await tester.pump();
+        expect(tester.widget<TextField>(password).obscureText, isTrue);
         key.currentState!.clearSensitiveInput();
-        expect(password.controller!.text, isEmpty);
+        expect(tester.widget<TextField>(password).controller!.text, isEmpty);
       }
       expect(tester.takeException(), isNull);
     });

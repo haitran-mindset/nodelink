@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 
 import 'ble_adapter.dart';
@@ -48,6 +49,7 @@ class BleService {
     _checkConnectionGeneration(id, generation);
     final ready = Completer<void>();
     _connecting[id] = ready;
+    if (kDebugMode) debugPrint('[BLE link] Connecting');
     unawaited(
       ready.future.then<void>((_) {}, onError: (Object _, StackTrace _) {}),
     );
@@ -62,6 +64,9 @@ class BleService {
               } else if (event.connectionState ==
                   BleConnectionState.disconnected) {
                 _connectedIds.remove(id);
+              }
+              if (kDebugMode) {
+                debugPrint('[BLE link] ${event.connectionState.name}');
               }
               if (!_states.isClosed) _states.add(event);
               if (event.connectionState == BleConnectionState.connected &&
@@ -83,7 +88,10 @@ class BleService {
           );
       await ready.future.timeout(const Duration(seconds: 16));
       _checkConnectionGeneration(id, generation);
-    } catch (_) {
+    } catch (error) {
+      if (kDebugMode) {
+        debugPrint('[BLE link] Connect failed: ${error.runtimeType}');
+      }
       if (_connectionGenerations[id] == generation) await _disconnect(id);
       rethrow;
     } finally {
@@ -105,6 +113,7 @@ class BleService {
       } catch (_) {
         _checkConnectionGeneration(id, generation);
         if (attempt == attempts - 1) rethrow;
+        if (kDebugMode) debugPrint('[BLE link] Retrying connection');
         await Future<void>.delayed(Duration(milliseconds: 400 * (attempt + 1)));
       }
     }
@@ -127,12 +136,19 @@ class BleService {
         await bond(id);
         _checkReadyConnection(id, generation);
       }
+      if (kDebugMode) debugPrint('[BLE link] Discovering GATT services');
       onStage?.call(BleConnectionStage.discovering);
       _checkReadyConnection(id, generation);
       final discovered = await services(id);
       _checkReadyConnection(id, generation);
+      if (kDebugMode) {
+        debugPrint('[BLE link] GATT ready: ${discovered.length} services');
+      }
       return discovered;
-    } catch (_) {
+    } catch (error) {
+      if (kDebugMode) {
+        debugPrint('[BLE link] Setup failed: ${error.runtimeType}');
+      }
       // A cancelled or superseded setup must not disconnect a newer session.
       if (_connectionGenerations[id] == generation) await disconnect(id);
       rethrow;
@@ -160,6 +176,7 @@ class BleService {
   }
 
   Future<void> disconnect(String id) {
+    if (kDebugMode) debugPrint('[BLE link] Disconnect requested');
     _nextGeneration(id);
     return _disconnect(id);
   }
@@ -224,8 +241,17 @@ class BleService {
   Future<void> bond(String id) async {
     final generation = _connectionGenerations[id] ?? 0;
     _checkReadyConnection(id, generation);
-    await adapter.bond(id);
-    _checkReadyConnection(id, generation);
+    if (kDebugMode) debugPrint('[BLE link] Pairing started');
+    try {
+      await adapter.bond(id);
+      _checkReadyConnection(id, generation);
+      if (kDebugMode) debugPrint('[BLE link] Pairing completed');
+    } catch (error) {
+      if (kDebugMode) {
+        debugPrint('[BLE link] Pairing failed: ${error.runtimeType}');
+      }
+      rethrow;
+    }
   }
 
   void _checkActive() {

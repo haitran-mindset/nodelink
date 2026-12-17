@@ -2,10 +2,12 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:esp_prov_core/esp_prov_core.dart';
+import 'package:flutter/foundation.dart' show debugPrint, kDebugMode;
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 
 import 'ble_models.dart';
 import 'ble_service.dart';
+import 'esp_wifi_device_info.dart';
 
 /// Espressif protocomm over the BLE connection owned by Device details.
 final class EspWifiTransport implements ProvTransport {
@@ -63,12 +65,18 @@ final class EspWifiTransport implements ProvTransport {
             .split('\u0000')
             .first;
         if (_requiredEndpoints.contains(endpoint) ||
-            (endpoint == ProvEndpoints.scan ||
-                endpoint == ProvEndpoints.ctrl)) {
+            endpoint == ProvEndpoints.scan ||
+            endpoint == ProvEndpoints.ctrl ||
+            endpoint == EspWifiDeviceInfo.endpoint) {
           endpoints[endpoint] = candidate.characteristic;
         }
       }
       if (_requiredEndpoints.every(endpoints.containsKey)) {
+        if (kDebugMode) {
+          debugPrint(
+            '[BLE provisioning] Endpoints: ${endpoints.keys.join(', ')}',
+          );
+        }
         return EspWifiTransport._(ble, deviceId, endpoints);
       }
     }
@@ -106,19 +114,36 @@ final class EspWifiTransport implements ProvTransport {
       if (endpoint == ProvEndpoints.protoVer && _versionResponse != null) {
         return Uint8List.fromList(_versionResponse!);
       }
+      final elapsed = kDebugMode ? (Stopwatch()..start()) : null;
+      var writing = true;
+      if (kDebugMode) debugPrint('[BLE provisioning] $endpoint request');
       try {
         // A protocomm request is one GATT write, followed by one read.
         await _ble.adapter
             .write(characteristic, request, withResponse: true)
             .timeout(const Duration(seconds: 10));
+        writing = false;
         final response = Uint8List.fromList(
           await _ble.adapter
               .read(characteristic)
               .timeout(const Duration(seconds: 10)),
         );
         if (endpoint == ProvEndpoints.protoVer) _versionResponse = response;
+        if (elapsed != null) {
+          debugPrint(
+            '[BLE provisioning] $endpoint reply in ${elapsed.elapsedMilliseconds} ms',
+          );
+        }
         return response;
       } on Exception catch (error) {
+        if (kDebugMode) {
+          final code = error is FlutterBluePlusException
+              ? ' code=${error.code}'
+              : '';
+          debugPrint(
+            '[BLE provisioning] $endpoint ${writing ? 'write' : 'read'} failed: ${error.runtimeType}$code',
+          );
+        }
         if (!_ble.isConnected(_deviceId)) {
           throw const DeviceDisconnected('The Bluetooth connection has ended.');
         }

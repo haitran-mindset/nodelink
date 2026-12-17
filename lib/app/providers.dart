@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
@@ -152,6 +153,11 @@ class Scanner extends Notifier<ScanState> {
     await _subscription?.cancel();
     if (generation != _generation || !ref.mounted) return;
     _subscription = null;
+    if (kDebugMode && state.scanning) {
+      debugPrint(
+        '[BLE scan] Stopped: ${state.devices.length} matching devices',
+      );
+    }
     state = ScanState(devices: state.devices);
   }
 
@@ -167,6 +173,7 @@ class Scanner extends Notifier<ScanState> {
     if (generation != _generation || !ref.mounted) return;
     _subscription = null;
     state = const ScanState(scanning: true);
+    if (kDebugMode) debugPrint('[BLE scan] Starting');
     try {
       if (Platform.isAndroid) {
         // Location permission is required by Android <= 30; on newer Android
@@ -180,6 +187,7 @@ class Scanner extends Notifier<ScanState> {
                     : [Permission.bluetoothScan, Permission.bluetoothConnect])
                 .request();
         if (permissions.values.any((s) => !s.isGranted)) {
+          if (kDebugMode) debugPrint('[BLE scan] Android permission denied');
           throw StateError(
             'Bluetooth permission is required. Enable it in Settings.',
           );
@@ -187,6 +195,9 @@ class Scanner extends Notifier<ScanState> {
       } else if (Platform.isIOS) {
         final permission = await Permission.bluetooth.request();
         if (!permission.isGranted) {
+          if (kDebugMode) {
+            debugPrint('[BLE scan] iOS Bluetooth permission denied');
+          }
           throw StateError('Bluetooth permission is required.');
         }
       }
@@ -196,6 +207,7 @@ class Scanner extends Notifier<ScanState> {
           .firstWhere((s) => s != BluetoothAdapterState.unknown)
           .timeout(const Duration(seconds: 5));
       if (generation != _generation) return;
+      if (kDebugMode) debugPrint('[BLE scan] Adapter: ${status.name}');
       if (status != BluetoothAdapterState.on) {
         throw StateError('Bluetooth is not ready: ${status.name}');
       }
@@ -228,6 +240,9 @@ class Scanner extends Notifier<ScanState> {
             },
             onError: (Object error) {
               if (generation == _generation) {
+                if (kDebugMode) {
+                  debugPrint('[BLE scan] Stream failed: ${error.runtimeType}');
+                }
                 _timer?.cancel();
                 unawaited(_subscription?.cancel());
                 state = ScanState(
@@ -237,9 +252,15 @@ class Scanner extends Notifier<ScanState> {
               }
             },
           );
-      _timer = Timer(bleScanDuration, () => unawaited(stop()));
+      _timer = Timer(bleScanDuration, () {
+        if (kDebugMode) debugPrint('[BLE scan] Time limit reached');
+        unawaited(stop());
+      });
     } catch (error) {
       if (generation == _generation) {
+        if (kDebugMode) {
+          debugPrint('[BLE scan] Start failed: ${error.runtimeType}');
+        }
         state = ScanState(error: formatUserError(error));
       }
     }

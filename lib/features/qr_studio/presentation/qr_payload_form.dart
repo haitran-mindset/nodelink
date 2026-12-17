@@ -25,6 +25,7 @@ class _QrPayloadFormState extends State<QrPayloadForm> {
   QrPayloadKind _kind = QrPayloadKind.text;
   String _security = 'WPA';
   bool _hidden = false;
+  bool _showPassword = false;
   String? _error;
 
   TextEditingController _controller(String key) =>
@@ -80,7 +81,7 @@ class _QrPayloadFormState extends State<QrPayloadForm> {
       enabled: widget.enabled,
       maxLines: lines,
       maxLength: QrPayloadCodec.maxCreateBytes,
-      obscureText: secret,
+      obscureText: secret && !_showPassword,
       autocorrect: false,
       enableSuggestions: !secret,
       keyboardType: keyboard,
@@ -89,6 +90,19 @@ class _QrPayloadFormState extends State<QrPayloadForm> {
         labelText: label,
         alignLabelWithHint: lines > 1,
         counterText: '',
+        suffixIcon: secret
+            ? IconButton(
+                tooltip: _showPassword ? 'Hide password' : 'Show password',
+                onPressed: widget.enabled
+                    ? () => setState(() => _showPassword = !_showPassword)
+                    : null,
+                icon: Icon(
+                  _showPassword
+                      ? Icons.visibility_off_outlined
+                      : Icons.visibility_outlined,
+                ),
+              )
+            : null,
       ),
     ),
   );
@@ -112,6 +126,7 @@ class _QrPayloadFormState extends State<QrPayloadForm> {
                   if (kind == null) return;
                   setState(() {
                     _kind = kind;
+                    _showPassword = false;
                     _error = null;
                   });
                   widget.onChanged();
