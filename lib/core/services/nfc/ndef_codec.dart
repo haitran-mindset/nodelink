@@ -10,10 +10,7 @@ class NdefCodec {
     final type = ascii.decode(record.type, allowInvalid: true);
     final supported =
         record.typeNameFormat == TypeNameFormat.wellKnown &&
-            (type == 'U' ||
-                type == 'T' &&
-                    (record.payload.isEmpty ||
-                        record.payload.first & 0x80 == 0)) ||
+            (type == 'U' || type == 'T') ||
         record.typeNameFormat == TypeNameFormat.media &&
             (type == 'application/json' || type.startsWith('text/'));
     if (record.payload.length > maxPreviewBytes) {
@@ -54,14 +51,17 @@ class NdefCodec {
     }
     final type = ascii.decode(record.type, allowInvalid: true);
     if (record.typeNameFormat == TypeNameFormat.wellKnown && type == 'T') {
-      if (bytes.isEmpty || bytes.first & 0x80 != 0) {
-        throw const FormatException('Only UTF-8 Text records are supported.');
-      }
-      final offset = 1 + (bytes.first & 0x3f);
-      if (offset > bytes.length) {
+      if (bytes.isEmpty) {
         throw const FormatException('Invalid Text record.');
       }
-      return utf8.decode(bytes.sublist(offset));
+      final isUtf16 = bytes.first & 0x80 != 0;
+      final languageLength = bytes.first & 0x3f;
+      final offset = 1 + languageLength;
+      if (offset > bytes.length || (isUtf16 && languageLength == 0)) {
+        throw const FormatException('Invalid Text record.');
+      }
+      final text = bytes.sublist(offset);
+      return isUtf16 ? _decodeUtf16(text) : utf8.decode(text);
     }
     if (record.typeNameFormat == TypeNameFormat.wellKnown && type == 'U') {
       const prefixes = [
@@ -112,6 +112,31 @@ class NdefCodec {
       return utf8.decode(bytes);
     }
     throw const FormatException('Unsupported NDEF record format.');
+  }
+
+  static String _decodeUtf16(List<int> bytes) {
+    const invalid = FormatException('Invalid UTF-16 Text record.');
+    if (bytes.length.isOdd) throw invalid;
+    final hasBom = bytes.length >= 2;
+    final littleEndian = hasBom && bytes[0] == 0xff && bytes[1] == 0xfe;
+    final bigEndianBom = hasBom && bytes[0] == 0xfe && bytes[1] == 0xff;
+    final units = <int>[];
+    var expectsLowSurrogate = false;
+    for (
+      var i = littleEndian || bigEndianBom ? 2 : 0;
+      i < bytes.length;
+      i += 2
+    ) {
+      final unit = littleEndian
+          ? bytes[i] | (bytes[i + 1] << 8)
+          : (bytes[i] << 8) | bytes[i + 1];
+      final isLowSurrogate = unit >= 0xdc00 && unit <= 0xdfff;
+      if (expectsLowSurrogate != isLowSurrogate) throw invalid;
+      expectsLowSurrogate = unit >= 0xd800 && unit <= 0xdbff;
+      units.add(unit);
+    }
+    if (expectsLowSurrogate) throw invalid;
+    return String.fromCharCodes(units);
   }
 }
 

@@ -283,7 +283,7 @@ class NfcWriterFormState extends State<NfcWriterForm> {
         ),
       const SizedBox(height: 8),
       const Text(
-        'Writing replaces the existing NDEF message. The tag must be writable.',
+        'Writing replaces the existing NDEF message. Keep the tag close until verification finishes.',
       ),
     ],
   );

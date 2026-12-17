@@ -70,7 +70,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('BLE Discovery'), findsOneWidget);
       expect(
-        find.widgetWithText(FilledButton, 'Scan for 30 seconds'),
+        find.widgetWithText(FilledButton, 'Scan · 30 sec'),
         findsOneWidget,
       );
 

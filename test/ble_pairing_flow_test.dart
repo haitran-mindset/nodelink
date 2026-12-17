@@ -141,7 +141,7 @@ void main() {
   });
 
   testWidgets(
-    'One Connect action runs required pairing; manual pairing is Advanced only',
+    'Required pairing runs during Connect and is not offered again',
     (tester) async {
       final adapter = MockBleAdapter()..bondGate = Completer<void>();
       final service = BleService(adapter);
@@ -160,37 +160,72 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.text('Create Android bond'), findsNothing);
-      expect(find.text('Pair device'), findsNothing);
+      expect(find.text('Pair via Bluetooth'), findsNothing);
       await tester.tap(find.widgetWithText(FilledButton, 'Connect'));
       await tester.pump();
       connected(adapter);
       await tester.pump();
-      expect(find.widgetWithText(FilledButton, 'Pairing…'), findsOneWidget);
+      expect(
+        find.text('Follow the pairing prompt on your phone.'),
+        findsOneWidget,
+      );
       expect(adapter.serviceCalls, 0);
       adapter.bondGate!.complete();
       await tester.pumpAndSettle();
-      expect(find.widgetWithText(FilledButton, 'Disconnect'), findsOneWidget);
+      expect(find.byTooltip('Disconnect'), findsOneWidget);
       expect(adapter.serviceCalls, 1);
+      expect(find.text('Connected'), findsOneWidget);
+      expect(find.text('Pair via Bluetooth'), findsNothing);
+      expect(find.text('Check MTU'), findsNothing);
       await tester.scrollUntilVisible(
-        find.text('Advanced'),
+        find.text('Bluetooth diagnostics'),
         180,
         scrollable: find.byType(Scrollable).first,
       );
-      await tester.tap(find.text('Advanced'));
+      await tester.tap(find.text('Bluetooth diagnostics'));
       await tester.pumpAndSettle();
-      await tester.scrollUntilVisible(
-        find.text('Pair device'),
-        100,
-        scrollable: find.byType(Scrollable).first,
-      );
-      expect(find.text('Security'), findsOneWidget);
-      expect(find.text('Pair device'), findsOneWidget);
+      expect(find.text('Check MTU'), findsOneWidget);
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.runAsync(() => tick());
       await service.dispose();
       await adapter.dispose();
     },
   );
+  testWidgets('Android manual pairing is available under Device information', (
+    tester,
+  ) async {
+    final adapter = MockBleAdapter();
+    final service = BleService(adapter);
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [bleProvider.overrideWithValue(service)],
+        child: const MaterialApp(
+          home: DeviceScreen(id: 'test', name: 'Device'),
+        ),
+      ),
+    );
+    await tester.tap(find.widgetWithText(FilledButton, 'Connect'));
+    await tester.pump();
+    connected(adapter);
+    await tester.pumpAndSettle();
+    expect(adapter.bondCalls, 0);
+    final pair = find.widgetWithText(OutlinedButton, 'Pair via Bluetooth');
+    expect(pair, findsNothing);
+    await tester.tap(find.text('Device information'));
+    await tester.pumpAndSettle();
+    expect(pair, findsOneWidget);
+    await tester.ensureVisible(pair);
+    await tester.tap(pair);
+    await tester.pumpAndSettle();
+    expect(adapter.bondCalls, 1);
+    expect(pair, findsNothing);
+    expect(find.text('Device paired.'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(() => tick());
+    await service.dispose();
+    await adapter.dispose();
+  });
+
   test('A late older pairing cannot disconnect a newer session for the same device', () async {
     final adapter = MockBleAdapter()..bondGate = Completer<void>();
     final service = BleService(adapter);
@@ -262,8 +297,8 @@ void main() {
       await tester.pump();
       await tester.runAsync(() => tick());
       await tester.pumpAndSettle();
-      expect(find.widgetWithText(FilledButton, 'Connect'), findsOneWidget);
-      expect(find.text('Connected • Unverified'), findsNothing);
+      expect(find.widgetWithText(FilledButton, 'Try again'), findsOneWidget);
+      expect(find.text('Connected'), findsNothing);
       expect(find.textContaining('Pairing rejected'), findsOneWidget);
       expect(adapter.serviceCalls, 0);
       await tester.pumpWidget(const SizedBox.shrink());

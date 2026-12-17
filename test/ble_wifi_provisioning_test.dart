@@ -6,9 +6,12 @@ import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nodelink/app/providers.dart';
+import 'package:nodelink/core/services/ble/ble_models.dart';
 import 'package:nodelink/core/services/ble/ble_service.dart';
 import 'package:nodelink/core/services/ble/ble_wifi_provisioning.dart';
 import 'package:nodelink/features/ble_pairing/presentation/ble_wifi_provision_screen.dart';
+import 'package:nodelink/features/ble_pairing/presentation/device_screen.dart';
+import 'package:nodelink/features/ble_pairing/presentation/iot_wifi_setup_screen.dart';
 
 import 'support/mock_ble_adapter.dart';
 
@@ -18,6 +21,27 @@ class _ProvisionMockBleAdapter extends MockBleAdapter {
       StreamController<List<int>>.broadcast();
   int negotiatedMtu = 23;
   List<int>? autoReplyOnWrite;
+  List<BluetoothService> deviceServices = [];
+  int securityVersion = 1;
+
+  @override
+  Future<List<int>> read(BluetoothCharacteristic characteristic) async {
+    if (characteristic.uuid == Guid('ff50')) {
+      return utf8.encode(
+        jsonEncode({
+          'prov': {
+            'ver': 'v1.1',
+            'sec_ver': securityVersion,
+            'cap': ['wifi_scan'],
+          },
+        }),
+      );
+    }
+    return super.read(characteristic);
+  }
+
+  @override
+  Future<List<BluetoothService>> services(String id) async => deviceServices;
 
   @override
   Future<int> mtu(String id, int size) async => negotiatedMtu;
@@ -52,12 +76,55 @@ class _FakeCharacteristic extends BluetoothCharacteristic {
     required super.serviceUuid,
     required super.characteristicUuid,
     required this.props,
+    this.endpoint,
   }) : super(remoteId: const DeviceIdentifier('esp32-1'));
 
   final CharacteristicProperties props;
+  final String? endpoint;
+
+  @override
+  List<BluetoothDescriptor> get descriptors => [
+    if (endpoint case final name?) _EndpointDescriptor(this, name),
+  ];
 
   @override
   CharacteristicProperties get properties => props;
+}
+
+class _EndpointDescriptor extends BluetoothDescriptor {
+  _EndpointDescriptor(BluetoothCharacteristic characteristic, this.endpoint)
+    : super(
+        remoteId: characteristic.remoteId,
+        serviceUuid: characteristic.serviceUuid,
+        characteristicUuid: characteristic.uuid,
+        descriptorUuid: Guid('2901'),
+      );
+
+  final String endpoint;
+
+  @override
+  Future<List<int>> read({int timeout = 15}) async => utf8.encode(endpoint);
+}
+
+BluetoothService _fakeEspService() {
+  final serviceUuid = Guid('021a9004-0382-4aea-bff4-6b3f1c5adfb4');
+  return _FakeService(
+    serviceUuid: serviceUuid,
+    characteristics: [
+      for (final (uuid, endpoint) in [
+        ('ff50', 'proto-ver'),
+        ('ff51', 'prov-session'),
+        ('ff52', 'prov-config'),
+        ('ff53', 'prov-scan'),
+      ])
+        _FakeCharacteristic(
+          serviceUuid: serviceUuid,
+          characteristicUuid: Guid(uuid),
+          props: const CharacteristicProperties(read: true, write: true),
+          endpoint: endpoint,
+        ),
+    ],
+  );
 }
 
 class _FakeService implements BluetoothService {
@@ -113,6 +180,112 @@ BluetoothService _fakeNusService() {
 }
 
 void main() {
+  testWidgets(
+    'UART Wi-Fi configuration remains under Advanced setup',
+    (
+      tester,
+    ) async {
+      final adapter = _ProvisionMockBleAdapter()
+        ..deviceServices = [_fakeNusService()];
+      final service = BleService(adapter);
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [bleProvider.overrideWithValue(service)],
+          child: const MaterialApp(
+            home: DeviceScreen(id: 'esp32-1', name: 'ESP32'),
+          ),
+        ),
+      );
+      expect(find.text('Set up Wi-Fi'), findsNothing);
+      await tester.tap(find.text('Connect'));
+      await tester.pump();
+      adapter.updates.add(
+        const BleConnectionUpdate(
+          deviceId: 'esp32-1',
+          connectionState: BleConnectionState.connected,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Set up Wi-Fi'), findsNothing);
+      await tester.scrollUntilVisible(
+        find.text('Advanced setup'),
+        160,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.tap(find.text('Advanced setup'));
+      await tester.pumpAndSettle();
+      final manual = find.text('Manual Wi-Fi setup');
+      await tester.ensureVisible(manual);
+      await tester.tap(manual);
+      await tester.pumpAndSettle();
+      expect(find.byType(BleWifiProvisionScreen), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      await service.dispose();
+      await adapter.dispose();
+    },
+  );
+
+  for (final security in [0, 1, 2]) {
+    testWidgets('ESP-IDF setup gates Wi-Fi behind security $security', (
+      tester,
+    ) async {
+      final adapter = _ProvisionMockBleAdapter()
+        ..deviceServices = [_fakeEspService()]
+        ..securityVersion = security;
+      final service = BleService(adapter);
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [bleProvider.overrideWithValue(service)],
+          child: const MaterialApp(
+            home: DeviceScreen(id: 'esp32-1', name: 'ESP32'),
+          ),
+        ),
+      );
+      await tester.tap(find.text('Connect'));
+      await tester.pump();
+      adapter.updates.add(
+        const BleConnectionUpdate(
+          deviceId: 'esp32-1',
+          connectionState: BleConnectionState.connected,
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Set up Wi-Fi'));
+      await tester.pumpAndSettle();
+      expect(find.byType(IotWifiSetupScreen), findsOneWidget);
+      expect(adapter.bondCalls, 0);
+      expect(find.text('Scan Wi-Fi networks'), findsNothing);
+      expect(find.text('Wi-Fi network name'), findsNothing);
+      expect(adapter.writtenChunks, [utf8.encode('---')]);
+      if (security == 0) {
+        expect(
+          find.textContaining('supported encrypted setup session'),
+          findsOneWidget,
+        );
+      } else {
+        final code = find.widgetWithText(TextField, 'Setup code (PoP)');
+        expect(tester.widget<TextField>(code).obscureText, isTrue);
+        await tester.tap(find.byTooltip('Show PoP code'));
+        await tester.pump();
+        expect(tester.widget<TextField>(code).obscureText, isFalse);
+        await tester.tap(find.byTooltip('Hide PoP code'));
+        await tester.pump();
+        expect(tester.widget<TextField>(code).obscureText, isTrue);
+        expect(
+          find.text('Setup username'),
+          security == 2 ? findsOneWidget : findsNothing,
+        );
+        final verify = find.widgetWithText(FilledButton, 'Verify setup code');
+        expect(tester.widget<FilledButton>(verify).onPressed, isNull);
+      }
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      await service.dispose();
+      await adapter.dispose();
+    });
+  }
+
   group('BleWifiPayloadCodec', () {
     test('validates SSID and password lengths', () {
       expect(

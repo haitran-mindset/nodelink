@@ -47,7 +47,7 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      await tester.tap(find.text('Scan for 30 seconds'));
+      await tester.tap(find.text('Scan · 30 sec'));
       await tester.pump();
       adapter.statuses.add(BluetoothAdapterState.on);
       await tester.pump();
@@ -68,19 +68,34 @@ void main() {
       );
       expect(find.text('SmartLock'), findsOneWidget);
       expect(find.text('Unnamed device'), findsOneWidget);
-      expect(find.text('-55 dBm • Strong'), findsOneWidget);
-      expect(find.text('-88 dBm • Weak'), findsOneWidget);
+      expect(find.text('Strong signal'), findsOneWidget);
+      expect(find.text('Weak signal'), findsOneWidget);
 
+      expect(find.byTooltip('-55 dBm'), findsOneWidget);
+      expect(find.text('AA:11'), findsNothing);
+      final hideUnnamed = find.widgetWithText(SwitchListTile, 'Hide unnamed');
       await tester.scrollUntilVisible(
-        find.text('Hide unnamed'),
+        hideUnnamed,
         -200,
         scrollable: find.byType(Scrollable).first,
       );
-      await tester.tap(find.widgetWithText(FilterChip, 'Hide unnamed'));
-      await tester.pump();
+      expect(tester.widget<SwitchListTile>(hideUnnamed).value, isFalse);
+      await tester.tap(hideUnnamed);
+      await tester.pump(const Duration(milliseconds: 250));
 
+      expect(tester.widget<SwitchListTile>(hideUnnamed).value, isTrue);
       expect(find.text('SmartLock'), findsOneWidget);
       expect(find.text('Unnamed device'), findsNothing);
+
+      await tester.tap(hideUnnamed);
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(tester.widget<SwitchListTile>(hideUnnamed).value, isFalse);
+      await tester.scrollUntilVisible(
+        find.text('Unnamed device'),
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      expect(find.text('Unnamed device'), findsOneWidget);
 
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump();

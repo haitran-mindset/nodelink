@@ -30,6 +30,7 @@ class NfcResultCard extends StatelessWidget {
     final tag = scan.tag;
     final memory = scan.memory;
     final notice = scan.notice ?? memory?.notice;
+    final unverifiedWrite = !savedSnapshot && scan.written && !scan.verified;
     MifareClassicLayout? layout;
     final sectors = tag.sectorCount ?? memory?.totalSectors;
     if (sectors != null) {
@@ -43,7 +44,9 @@ class NfcResultCard extends StatelessWidget {
     final label = savedSnapshot
         ? 'Saved snapshot'
         : scan.written
-        ? 'NDEF written'
+        ? (scan.verified
+              ? 'NDEF written and verified'
+              : 'NDEF written · verification incomplete')
         : memory != null && memory.sectorsRead == memory.totalSectors
         ? 'Memory read complete'
         : scan.records.isNotEmpty
@@ -57,8 +60,10 @@ class NfcResultCard extends StatelessWidget {
             alignment: Alignment.centerLeft,
             child: StatusPill(
               label: label,
-              icon: Icons.check_circle_outline_rounded,
-              positive: true,
+              icon: unverifiedWrite
+                  ? Icons.info_outline_rounded
+                  : Icons.check_circle_outline_rounded,
+              positive: !unverifiedWrite,
             ),
           ),
           const SizedBox(height: 16),
@@ -70,26 +75,27 @@ class NfcResultCard extends StatelessWidget {
               value: NfcTagAdvisor.analyzeContent(scan).label,
             ),
           const SizedBox(height: 8),
-          Text(
-            scan.written
-                ? 'Switch to Read tag to inspect the written content.'
-                : memory != null
-                ? 'Classic memory scan'
-                : tag.ndefAvailable
-                ? (scan.records.isEmpty
-                      ? 'NDEF available'
-                      : '${scan.records.length} NDEF records')
-                : savedSnapshot
-                ? 'NDEF was not available in this snapshot.'
-                : 'NDEF is not available on this phone for this tag.',
-          ),
+          if (!scan.written || notice == null)
+            Text(
+              scan.written
+                  ? 'Switch to Read tag to inspect the written content.'
+                  : memory != null
+                  ? 'Classic memory scan'
+                  : tag.ndefAvailable
+                  ? (scan.records.isEmpty
+                        ? 'NDEF available'
+                        : '${scan.records.length} NDEF records')
+                  : savedSnapshot
+                  ? 'NDEF was not available in this snapshot.'
+                  : 'NDEF is not available on this phone for this tag.',
+            ),
           if (notice != null)
             Padding(
               padding: const EdgeInsets.only(top: 12),
               child: InfoNotice(
                 message: notice,
                 isError: memory != null && memory.blocksRead == 0,
-                isSuccess: scan.written,
+                isSuccess: scan.written && scan.verified,
               ),
             ),
           const Divider(height: 28),

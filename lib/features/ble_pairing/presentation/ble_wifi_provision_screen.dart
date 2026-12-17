@@ -41,6 +41,7 @@ class _BleWifiProvisionScreenState
   bool _negotiateMtu =
       !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
   bool _showPassword = false;
+  bool _showPop = false;
   bool _busy = false;
   WifiProvisionStage? _stage;
   WifiProvisionResult? _result;
@@ -309,11 +310,24 @@ class _BleWifiProvisionScreenState
                   TextField(
                     controller: _pop,
                     enabled: !_busy,
+                    obscureText: !_showPop,
                     autocorrect: false,
+                    enableSuggestions: false,
                     onChanged: (_) => setState(() {}),
-                    decoration: const InputDecoration(
+                    decoration: InputDecoration(
                       labelText: 'Proof of Possession / PIN (optional)',
                       hintText: 'e.g. abcd1234',
+                      suffixIcon: IconButton(
+                        tooltip: _showPop ? 'Hide PoP code' : 'Show PoP code',
+                        onPressed: _busy
+                            ? null
+                            : () => setState(() => _showPop = !_showPop),
+                        icon: Icon(
+                          _showPop
+                              ? Icons.visibility_off_outlined
+                              : Icons.visibility_outlined,
+                        ),
+                      ),
                     ),
                   ),
                 ],

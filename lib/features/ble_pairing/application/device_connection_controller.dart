@@ -40,6 +40,7 @@ class DeviceConnectionState {
   const DeviceConnectionState({
     this.busy = false,
     this.connected = false,
+    this.pairingCompleted = false,
     this.stage,
     this.message = 'Not connected',
     this.hasError = false,
@@ -50,6 +51,7 @@ class DeviceConnectionState {
 
   final bool busy;
   final bool connected;
+  final bool pairingCompleted;
   final BleConnectionStage? stage;
   final String message;
   final bool hasError;
@@ -60,6 +62,7 @@ class DeviceConnectionState {
   DeviceConnectionState copyWith({
     bool? busy,
     bool? connected,
+    bool? pairingCompleted,
     BleConnectionStage? Function()? stage,
     String? message,
     bool? hasError,
@@ -69,6 +72,7 @@ class DeviceConnectionState {
   }) => DeviceConnectionState(
     busy: busy ?? this.busy,
     connected: connected ?? this.connected,
+    pairingCompleted: pairingCompleted ?? this.pairingCompleted,
     stage: stage != null ? stage() : this.stage,
     message: message ?? this.message,
     hasError: hasError ?? this.hasError,
@@ -117,7 +121,9 @@ class DeviceConnectionController extends Notifier<DeviceConnectionState> {
 
       state = state.copyWith(
         connected: event.connectionState == BleConnectionState.connected,
-        message: event.connectionState.name,
+        message: event.connectionState == BleConnectionState.connected
+            ? 'Connected'
+            : event.connectionState.name,
         hasError: false,
       );
     });
@@ -169,6 +175,7 @@ class DeviceConnectionController extends Notifier<DeviceConnectionState> {
     if (!ref.mounted) return;
     state = state.copyWith(
       connected: false,
+      pairingCompleted: false,
       services: const [],
       subscribed: false,
       message: preserveError ? state.message : message,
@@ -200,9 +207,10 @@ class DeviceConnectionController extends Notifier<DeviceConnectionState> {
       return;
     }
 
+    final pairingPolicy = ref.read(blePairingPolicyProvider(deviceId));
     final services = await ble.connectAndDiscover(
       deviceId,
-      pairingPolicy: ref.read(blePairingPolicyProvider(deviceId)),
+      pairingPolicy: pairingPolicy,
       onStage: _showStage,
     );
     if (!ref.mounted) return;
@@ -210,7 +218,8 @@ class DeviceConnectionController extends Notifier<DeviceConnectionState> {
     state = state.copyWith(
       connected: true,
       services: services,
-      message: 'Connected • Not authenticated',
+      pairingCompleted: pairingPolicy == BlePairingPolicy.required,
+      message: 'Connected',
       hasError: false,
     );
   });
@@ -231,7 +240,10 @@ class DeviceConnectionController extends Notifier<DeviceConnectionState> {
     if (!state.connected) {
       throw StateError('The device disconnected during pairing.');
     }
-    _showMessage('Pairing completed. Device identity is still unverified.');
+    if (ref.mounted) {
+      state = state.copyWith(pairingCompleted: true);
+      _showMessage('Device paired.');
+    }
   });
 
   static const _maxLogs = 50;

@@ -4,6 +4,7 @@ import 'package:nodelink/app/providers.dart';
 import 'package:nodelink/core/services/ble/ble_service.dart';
 import 'package:nodelink/core/services/ble/ble_models.dart';
 import 'package:nodelink/features/ble_pairing/presentation/scan_screen.dart';
+import 'package:nodelink/shared/widgets/connection_visual.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -22,19 +23,22 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    final start = find.widgetWithText(FilledButton, 'Scan for 30 seconds');
+    final start = find.widgetWithText(FilledButton, 'Scan · 30 sec');
     await tester.ensureVisible(start);
     await tester.tap(start);
     await tester.pump();
     adapter.statuses.add(BluetoothAdapterState.on);
     await tester.pump();
     expect(adapter.scanCalls, 1);
+    final visual = find.byType(ConnectionVisual);
+    expect(tester.widget<ConnectionVisual>(visual).active, isTrue);
     expect(find.byType(LinearProgressIndicator), findsNothing);
     await tester.tap(find.widgetWithText(FilledButton, 'Cancel scan'));
     await tester.pump();
     await tester.runAsync(() => Future<void>.delayed(Duration.zero));
     await tester.pumpAndSettle();
-    expect(find.text('Scan for 30 seconds'), findsOneWidget);
+    expect(find.text('Scan · 30 sec'), findsOneWidget);
+    expect(tester.widget<ConnectionVisual>(visual).active, isFalse);
     expect(adapter.discoveries.hasListener, isFalse);
     await tester.pumpWidget(const SizedBox.shrink());
     await service.dispose();
@@ -57,21 +61,8 @@ void main() {
             widget is TextField &&
             widget.decoration?.labelText == 'Search scanned devices',
       );
-      await tester.scrollUntilVisible(
-        search,
-        200,
-        scrollable: find.byType(Scrollable).first,
-      );
-      await tester.enterText(search, 'sensor');
-      tester.testTextInput.hide();
-      FocusManager.instance.primaryFocus?.unfocus();
-      await tester.pump(const Duration(milliseconds: 200));
-      tester
-          .state<ScrollableState>(find.byType(Scrollable).first)
-          .position
-          .jumpTo(0);
-      await tester.pump(const Duration(milliseconds: 200));
-      final start = find.widgetWithText(FilledButton, 'Scan for 30 seconds');
+      expect(search, findsNothing);
+      final start = find.widgetWithText(FilledButton, 'Scan · 30 sec');
       await tester.scrollUntilVisible(
         start,
         -200,
@@ -186,7 +177,7 @@ void main() {
       FocusManager.instance.primaryFocus?.unfocus();
       tester.testTextInput.hide();
       await tester.pumpAndSettle();
-      final start = find.widgetWithText(FilledButton, 'Scan for 30 seconds');
+      final start = find.widgetWithText(FilledButton, 'Scan · 30 sec');
       await tester.scrollUntilVisible(
         start,
         -160,

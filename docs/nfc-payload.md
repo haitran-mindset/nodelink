@@ -1,6 +1,6 @@
 # NFC payload
 
-The core previews NDEF UTF-8 Text, standard URI prefixes, JSON MIME and `text/*`
+The core previews NDEF UTF-8 and UTF-16 Text, standard URI prefixes, JSON MIME and `text/*`
 records. Every record retains its raw bytes and an independent decoding outcome,
 including unsupported/binary or malformed records. The generic core writer accepts
 NDEF messages; nodelink validates a version-1 device payload in its feature and
@@ -10,7 +10,7 @@ Non-NDEF tags return discovery metadata instead of a generic unsupported-tag
 error. Metadata includes native-reported UID, technology list, NDEF availability,
 and Android MIFARE Classic geometry/ATQA/SAK when available. CUID rewrite capability
 cannot be verified from ordinary discovery and is not inferred from the UID.
-Raw APDU/ISO15693 commands and UTF-16 Text are not implemented.
+Raw APDU/ISO15693 commands are outside the scope of the NFC core.
 
 ## CUID / MIFARE Classic memory reads (Android)
 

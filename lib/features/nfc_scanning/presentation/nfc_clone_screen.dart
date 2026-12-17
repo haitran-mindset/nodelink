@@ -949,7 +949,7 @@ class _NfcCloneScreenState extends ConsumerState<NfcCloneScreen> {
                   ),
                 ),
           icon: const Icon(Icons.edit_outlined),
-          label: const Text('Change CUID UID'),
+          label: const Text('Change card ID'),
         ),
       ],
     );

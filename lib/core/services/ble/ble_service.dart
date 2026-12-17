@@ -31,6 +31,7 @@ class BleService {
   final _states = StreamController<BleConnectionUpdate>.broadcast();
 
   Stream<BleConnectionUpdate> get connections => _states.stream;
+  bool isConnected(String id) => _connectedIds.contains(id);
   Stream<BluetoothAdapterState> get status => adapter.status;
 
   Stream<BleDevice> scan({List<Guid> services = const []}) =>

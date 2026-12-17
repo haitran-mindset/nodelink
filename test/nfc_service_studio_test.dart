@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -18,7 +19,12 @@ import 'package:nodelink/features/nfc_scanning/presentation/nfc_cuid_screen.dart
 import 'support/mock_nfc_manager.dart';
 
 class _FakeNdef implements Ndef {
-  _FakeNdef({this.corruptReadBack = false, this.isWritable = true});
+  _FakeNdef({
+    this.corruptReadBack = false,
+    this.isWritable = true,
+    this.stallReadBack = false,
+    this.failReadBack = false,
+  });
 
   @override
   final bool isWritable;
@@ -31,6 +37,8 @@ class _FakeNdef implements Ndef {
 
   NdefMessage? message;
   final bool corruptReadBack;
+  final bool stallReadBack;
+  final bool failReadBack;
   int writes = 0;
 
   @override
@@ -38,6 +46,8 @@ class _FakeNdef implements Ndef {
 
   @override
   Future<NdefMessage?> read() async {
+    if (failReadBack) throw const NfcReadException('Tag connection lost.');
+    if (stallReadBack) return Completer<NdefMessage?>().future;
     if (corruptReadBack) {
       return NdefMessage(records: [NdefRecordFactory.text('CORRUPTED')]);
     }
@@ -318,52 +328,73 @@ void main() {
       },
     );
 
-    test('verifies written NDEF bytes and rejects mismatch', () async {
-      final manager = MockNfcAdapter();
-      final goodNdef = _FakeNdef();
-      final goodService = NfcService(
-        manager: manager,
-        inspectTag: (_) => NfcTagSnapshot(
-          info: const NfcTagInfo(
-            type: 'MIFARE Ultralight',
-            uid: '04:AA:BB:CC',
-            technologies: ['NfcA', 'Ndef'],
-            ndefAvailable: true,
-            ndefWritable: true,
-            ndefCapacity: 504,
+    for (final scenario in [
+      'match',
+      'mismatch',
+      'read error',
+      'timeout',
+      'over capacity',
+    ]) {
+      test('reports NDEF write outcome for $scenario', () async {
+        final manager = MockNfcAdapter();
+        final ndef = _FakeNdef(
+          corruptReadBack: scenario == 'mismatch',
+          stallReadBack: scenario == 'timeout',
+          failReadBack: scenario == 'read error',
+        );
+        final service = NfcService(
+          manager: manager,
+          timeout: scenario == 'timeout'
+              ? const Duration(milliseconds: 25)
+              : const Duration(seconds: 30),
+          inspectTag: (_) => NfcTagSnapshot(
+            info: const NfcTagInfo(
+              type: 'MIFARE Ultralight',
+              technologies: ['Ndef'],
+              ndefAvailable: true,
+            ),
+            ndef: ndef,
           ),
-          ndef: goodNdef,
-        ),
-      );
-      final msg = NdefMessage(records: [NdefRecordFactory.text('Verified!')]);
-      final okFuture = goodService.session(write: msg, verifyAfterWrite: true);
-      await manager.started.future;
-      manager.discovered!(const NfcTag(data: {}));
-      final okResult = await okFuture;
-      expect(okResult.written, isTrue);
-      expect(okResult.verified, isTrue);
+        );
+        final overCapacity = scenario == 'over capacity';
+        final msg = NdefMessage(
+          records: [
+            NdefRecordFactory.text(overCapacity ? 'A' * 504 : 'Verified!'),
+          ],
+        );
+        final pending = service.session(write: msg, verifyAfterWrite: true);
+        final checked = overCapacity
+            ? expectLater(
+                pending,
+                throwsA(
+                  isA<NfcReadException>().having(
+                    (error) => error.toString(),
+                    'message',
+                    contains(
+                      'needs ${msg.byteLength} bytes. This tag can hold 504 bytes.',
+                    ),
+                  ),
+                ),
+              )
+            : null;
+        await manager.started.future;
+        manager.discovered!(const NfcTag(data: {}));
 
-      final badManager = MockNfcAdapter();
-      final badNdef = _FakeNdef(corruptReadBack: true);
-      final badService = NfcService(
-        manager: badManager,
-        inspectTag: (_) => NfcTagSnapshot(
-          info: const NfcTagInfo(
-            type: 'MIFARE Ultralight',
-            technologies: ['NfcA', 'Ndef'],
-            ndefAvailable: true,
-            ndefWritable: true,
-            ndefCapacity: 504,
-          ),
-          ndef: badNdef,
-        ),
-      );
-      final badFuture = badService.session(write: msg, verifyAfterWrite: true);
-      final checked = expectLater(badFuture, throwsA(isA<NfcReadException>()));
-      await badManager.started.future;
-      badManager.discovered!(const NfcTag(data: {}));
-      await checked;
-    });
+        if (checked != null) {
+          await checked;
+          expect(ndef.writes, 0);
+          return;
+        }
+        final result = await pending;
+        expect(result.written, isTrue);
+        expect(result.verified, scenario == 'match');
+        expect(
+          result.notice,
+          scenario == 'match' ? isNull : contains('scan it again'),
+        );
+        expect(ndef.writes, 1);
+      });
+    }
   });
 
   group('MIFARE Classic per-sector keys & safe data-block writes', () {
@@ -496,7 +527,7 @@ void main() {
         );
         expect(find.text('Read card'), findsOneWidget);
         expect(find.byKey(const ValueKey('cuid-uid')), findsNothing);
-        expect(find.text('Write and verify card'), findsNothing);
+        expect(find.text('Scan target card'), findsNothing);
         expect(
           find.byKey(const ValueKey('cuid-key')).hitTestable(),
           findsNothing,
@@ -563,9 +594,18 @@ void main() {
     ) async {
       final manager = MockNfcAdapter();
       final tag = _InMemoryClassicTag();
+      String? detectedUid;
+      void discover(String uid) {
+        detectedUid = uid;
+        manager.discovered!(const NfcTag(data: {}));
+      }
+
       final service = NfcService(
         manager: manager,
-        inspectTag: (_) => NfcTagSnapshot(info: cuidScan().tag, mifare: tag),
+        inspectTag: (_) => NfcTagSnapshot(
+          info: cuidScan(uid: detectedUid).tag,
+          mifare: tag,
+        ),
       );
       await tester.pumpWidget(
         ProviderScope(
@@ -583,14 +623,53 @@ void main() {
         '11 22 33 44',
       );
       await tester.scrollUntilVisible(
-        find.text('Write and verify card'),
+        find.text('Scan target card'),
         150,
         scrollable: find.byType(Scrollable).first,
       );
-      await tester.tap(find.text('Write and verify card'));
+      Future<void> scanTarget(String uid) async {
+        await tester.ensureVisible(find.text('Scan target card'));
+        await tester.tap(find.text('Scan target card'));
+        await tester.pump();
+        discover(uid);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+      }
+
+      await scanTarget('00:01:02:03');
+      expect(
+        find.textContaining('target UID matches the source UID'),
+        findsOneWidget,
+      );
+      expect(tag.writtenBlocks, isEmpty);
+
+      await scanTarget('AA:BB:CC:DD');
+      expect(
+        find.text('Target UID before writing: AA:BB:CC:DD'),
+        findsOneWidget,
+      );
+      expect(tag.writtenBlocks, isEmpty);
+      await tester.tap(find.widgetWithText(TextButton, 'Cancel').last);
+      await tester.pumpAndSettle();
+      expect(tag.writtenBlocks, isEmpty);
+
+      await scanTarget('AA:BB:CC:DD');
+      await tester.tap(find.text('Confirm write'));
       await tester.pump();
-      await manager.started.future;
-      manager.discovered!(const NfcTag(data: {}));
+      await tester.pump(const Duration(milliseconds: 300));
+      discover('11:22:33:44');
+      await tester.pumpAndSettle();
+      expect(
+        find.textContaining('does not match the confirmed target UID'),
+        findsOneWidget,
+      );
+      expect(tag.writtenBlocks, isEmpty);
+
+      await scanTarget('AA:BB:CC:DD');
+      await tester.tap(find.text('Confirm write'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      discover('AA:BB:CC:DD');
       await tester.pumpAndSettle();
       expect(tag.memory[0], [
         0x11,
@@ -663,14 +742,14 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.textContaining('Enter 8 HEX characters'), findsOneWidget);
       await tester.scrollUntilVisible(
-        find.text('Write and verify card'),
+        find.text('Scan target card'),
         150,
         scrollable: find.byType(Scrollable).first,
       );
       expect(
         tester
             .widget<FilledButton>(
-              find.widgetWithText(FilledButton, 'Write and verify card'),
+              find.widgetWithText(FilledButton, 'Scan target card'),
             )
             .onPressed,
         isNull,

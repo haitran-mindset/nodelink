@@ -233,6 +233,38 @@ void main() {
     });
   }
 
+  for (final verified in [true, false]) {
+    testWidgets('Write result shows verification status ($verified)', (
+      tester,
+    ) async {
+      final result = NfcSessionResult(
+        tag: const NfcTagInfo(
+          type: 'NDEF tag',
+          technologies: ['Ndef'],
+          ndefAvailable: true,
+        ),
+        written: true,
+        verified: verified,
+        notice: verified ? null : 'Switch to Read tag and scan it again.',
+      );
+      await tester.pumpWidget(
+        app(Scaffold(body: NfcResultCard(result: NfcResult(result, null)))),
+      );
+      expect(
+        find.text(
+          verified
+              ? 'NDEF written and verified'
+              : 'NDEF written · verification incomplete',
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.text('Switch to Read tag and scan it again.'),
+        verified ? findsNothing : findsOneWidget,
+      );
+    });
+  }
+
   testWidgets('Tag inspector reports writable capacity and native capability', (
     tester,
   ) async {

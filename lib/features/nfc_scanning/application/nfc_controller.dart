@@ -57,6 +57,7 @@ class NfcController extends Notifier<AsyncValue<NfcResult?>> {
                         ],
                       )),
             mifare: mifare,
+            verifyAfterWrite: write != null || message != null,
           );
       DeviceIdentity? identity;
       if (write == null && message == null) {

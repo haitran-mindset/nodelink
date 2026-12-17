@@ -69,6 +69,7 @@ class NfcService {
     );
     var started = false;
     var reading = false;
+    NfcSessionResult? unverifiedWrite;
 
     try {
       if (await manager.checkAvailability() != NfcAvailability.enabled) {
@@ -81,7 +82,11 @@ class NfcService {
       await manager.startSession(
         pollingOptions: {NfcPollingOption.iso14443, NfcPollingOption.iso15693},
         onSessionErrorIos: (error) {
-          if (!completion.isCompleted) {
+          if (completion.isCompleted) return;
+          final written = unverifiedWrite;
+          if (written != null) {
+            completion.complete(written);
+          } else {
             completion.completeError(
               NfcReadException('The NFC session ended: ${error.message}'),
             );
@@ -97,6 +102,7 @@ class NfcService {
               mifare: mifare,
               formatIfNeeded: formatIfNeeded,
               verifyAfterWrite: verifyAfterWrite,
+              onVerifying: (result) => unverifiedWrite = result,
               cancelled: () => completion.isCompleted,
             );
             if (!completion.isCompleted) completion.complete(result);
@@ -110,6 +116,11 @@ class NfcService {
       return await completion.future.timeout(
         timeout,
         onTimeout: () {
+          final written = unverifiedWrite;
+          if (written != null) {
+            if (!completion.isCompleted) completion.complete(written);
+            return written;
+          }
           const error = NfcReadException(
             'The NFC session timed out. Keep the tag close and try again.',
           );
@@ -133,6 +144,7 @@ class NfcService {
     MifareReadRequest? mifare,
     required bool formatIfNeeded,
     required bool verifyAfterWrite,
+    required void Function(NfcSessionResult) onVerifying,
     required bool Function() cancelled,
   }) async {
     final snapshot = _inspectTag(tag);
@@ -235,35 +247,45 @@ class NfcService {
       }
       final message = write;
       if (message.byteLength > ndef.maxSize) {
-        throw const NfcReadException('The tag does not have enough capacity.');
+        throw NfcReadException(
+          'The NDEF message needs ${message.byteLength} bytes. '
+          'This tag can hold ${ndef.maxSize} bytes.',
+        );
       }
       if (cancelled()) {
         throw const NfcReadException('The NFC session was cancelled.');
       }
       await ndef.write(message: message);
-      var verified = false;
-      if (verifyAfterWrite) {
-        if (cancelled()) {
-          throw const NfcReadException('The NFC session was cancelled.');
-        }
+      final records = message.records.map(NdefCodec.inspect).toList();
+      final written = NfcSessionResult(
+        tag: snapshot.info,
+        records: records,
+        written: true,
+        notice: verifyAfterWrite
+            ? 'The tag was written, but its contents could not be verified. '
+                  'Switch to Read tag and scan it again to check the result.'
+            : null,
+      );
+      if (!verifyAfterWrite || cancelled()) return written;
+      onVerifying(written);
+      try {
         final readBack = await ndef.read();
-        if (readBack == null ||
-            !listEquals(
+        if (readBack != null &&
+            listEquals(
               NdefWireCodec.encode(readBack),
               NdefWireCodec.encode(message),
             )) {
-          throw const NfcReadException(
-            'Write verification failed. Re-tap the tag and try again.',
+          return NfcSessionResult(
+            tag: snapshot.info,
+            records: records,
+            written: true,
+            verified: true,
           );
         }
-        verified = true;
+      } on Exception {
+        // The native write returned successfully before read-back failed.
       }
-      return NfcSessionResult(
-        tag: snapshot.info,
-        records: message.records.map(NdefCodec.inspect).toList(),
-        written: true,
-        verified: verified,
-      );
+      return written;
     }
 
     final message = await ndef.read();
@@ -331,7 +353,10 @@ class NfcService {
         throw const NfcReadException('The tag is read-only.');
       }
       if (message.byteLength > ndef.maxSize) {
-        throw const NfcReadException('The tag does not have enough capacity.');
+        throw NfcReadException(
+          'The NDEF message needs ${message.byteLength} bytes. '
+          'This tag can hold ${ndef.maxSize} bytes.',
+        );
       }
       if (cancelled()) {
         throw const NfcReadException('The NFC session was cancelled.');
@@ -399,11 +424,27 @@ class NfcService {
     onFinally: keys.clear,
   );
 
+  /// Identifies the target without reading or writing its memory.
+  Future<NfcSessionResult> identifyCuidTarget() => _runCustomSession(
+    onTag: (snapshot, _) async {
+      if (snapshot.mifare == null) {
+        throw const NfcReadException(
+          'Use a MIFARE Classic target and a compatible Android phone.',
+        );
+      }
+      if (snapshot.info.uid == null || snapshot.info.uid!.isEmpty) {
+        throw const NfcReadException('The target UID could not be read.');
+      }
+      return NfcSessionResult(tag: snapshot.info);
+    },
+  );
+
   /// Writes all 16 manufacturer bytes on cards supporting authenticated block 0
   /// writes (CUID / Gen2). No proprietary unlock commands are attempted.
   Future<NfcSessionResult> writeCuidBlock0(
     Uint8List bytes, {
     required MifareReadRequest keys,
+    String? expectedTargetUid,
   }) {
     final payload = Uint8List.fromList(bytes);
     return _runCustomSession(
@@ -412,6 +453,12 @@ class NfcService {
         if (classic == null) {
           throw const NfcReadException(
             'CUID writing requires a supported Android MIFARE Classic phone and tag.',
+          );
+        }
+        if (expectedTargetUid != null &&
+            snapshot.info.uid != expectedTargetUid) {
+          throw const NfcReadException(
+            'This tag does not match the confirmed target UID. No data was written.',
           );
         }
         await writeMifareDataBlocks(

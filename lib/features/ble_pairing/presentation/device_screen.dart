@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../app/providers.dart';
 import '../../../core/services/ble/ble_models.dart';
+import '../../../core/services/ble/esp_wifi_transport.dart';
 import '../../../shared/widgets/app_snackbar.dart';
 import '../../../shared/widgets/page_frame.dart';
 import '../../../shared/widgets/text_input_dialog.dart';
@@ -13,6 +14,7 @@ import '../../../shared/widgets/ui_components.dart';
 import '../../device_onboarding/domain/device_identity.dart';
 import '../application/device_connection_controller.dart';
 import 'ble_wifi_provision_screen.dart';
+import 'iot_wifi_setup_screen.dart';
 import 'widgets/gatt_service_card.dart';
 
 class DeviceScreen extends ConsumerWidget {
@@ -80,6 +82,37 @@ class DeviceScreen extends ConsumerWidget {
     final controller = ref.read(deviceConnectionProvider(id).notifier);
     final theme = Theme.of(context);
 
+    final canPair =
+        state.connected &&
+        !state.pairingCompleted &&
+        !kIsWeb &&
+        defaultTargetPlatform == TargetPlatform.android;
+    final canSetUpWifi =
+        state.connected &&
+        EspWifiTransport.maySupportProvisioning(state.services);
+    final showActivity =
+        state.connected && state.stage == null && state.message != 'Connected';
+
+    void openWifiSetup() => Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => IotWifiSetupScreen(
+          deviceId: id,
+          deviceName: name,
+          services: state.services,
+        ),
+      ),
+    );
+
+    void openManualWifiSetup() => Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => BleWifiProvisionScreen(
+          deviceId: id,
+          deviceName: name,
+          services: state.services,
+        ),
+      ),
+    );
+
     return PageFrame(
       title: 'Device details',
       children: [
@@ -118,40 +151,47 @@ class DeviceScreen extends ConsumerWidget {
                             BleConnectionStage.discovering =>
                               'Loading services',
                             null =>
-                              state.connected
-                                  ? 'Connected • Unverified'
-                                  : 'Not connected',
+                              state.connected ? 'Connected' : 'Not connected',
                           },
                           positive: state.connected && state.stage == null,
                         ),
                       ],
                     ),
                   ),
+                  if (state.connected && state.stage == null) ...[
+                    const SizedBox(width: 8),
+                    IconButton.outlined(
+                      tooltip: 'Disconnect',
+                      onPressed: state.busy
+                          ? null
+                          : controller.toggleConnection,
+                      icon: const Icon(Icons.link_off_rounded),
+                    ),
+                  ],
                 ],
               ),
-              const SizedBox(height: 22),
-              SizedBox(
-                width: double.infinity,
-                child: FilledButton.icon(
-                  onPressed: state.busy ? null : controller.toggleConnection,
-                  icon: Icon(
-                    state.connected
-                        ? Icons.link_off_rounded
-                        : Icons.bluetooth_connected_rounded,
+              if (!state.connected || state.stage != null || canSetUpWifi)
+                const SizedBox(height: 20),
+              if (state.stage == BleConnectionStage.pairing)
+                const Text('Follow the pairing prompt on your phone.')
+              else if (state.stage == null && !state.connected)
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton.icon(
+                    onPressed: state.busy ? null : controller.toggleConnection,
+                    icon: const Icon(Icons.bluetooth_connected_rounded),
+                    label: Text(state.hasError ? 'Try again' : 'Connect'),
                   ),
-                  label: Text(switch (state.stage) {
-                    BleConnectionStage.connecting => 'Connecting…',
-                    BleConnectionStage.pairing => 'Pairing…',
-                    BleConnectionStage.discovering => 'Loading services…',
-                    null => state.connected ? 'Disconnect' : 'Connect',
-                  }),
+                )
+              else if (state.stage == null && canSetUpWifi)
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton.icon(
+                    onPressed: state.busy ? null : openWifiSetup,
+                    icon: const Icon(Icons.wifi_rounded),
+                    label: const Text('Set up Wi-Fi'),
+                  ),
                 ),
-              ),
-              const SizedBox(height: 10),
-              const Text(
-                'Your phone will ask to pair if the device requires it.',
-                textAlign: TextAlign.center,
-              ),
               if (state.busy) ...[
                 const SizedBox(height: 16),
                 const LinearProgressIndicator(),
@@ -159,12 +199,11 @@ class DeviceScreen extends ConsumerWidget {
             ],
           ),
         ),
-        InfoNotice(
-          title: state.hasError ? 'Action needed' : 'Connection activity',
-          message: state.message,
-          isError: state.hasError,
-          isSuccess: state.connected && !state.hasError,
-        ),
+        if (state.hasError || showActivity)
+          InfoNotice(
+            message: state.message,
+            isError: state.hasError,
+          ),
         Card(
           child: ExpansionTile(
             shape: const Border(),
@@ -180,189 +219,164 @@ class DeviceScreen extends ConsumerWidget {
                 'Pairing and bonding are managed by the OS. A connection alone '
                 'does not verify device identity.',
               ),
+              if (canPair) ...[
+                const SizedBox(height: 12),
+                OutlinedButton.icon(
+                  onPressed: state.busy ? null : controller.createBond,
+                  icon: const Icon(Icons.bluetooth_rounded),
+                  label: const Text('Pair via Bluetooth'),
+                ),
+              ],
             ],
           ),
         ),
         if (state.connected) ...[
-          SectionTitle(
-            'Services & characteristics',
-            trailing: IconButton(
-              tooltip: 'Refresh GATT',
-              onPressed: state.busy || !state.connected
-                  ? null
-                  : controller.refreshServices,
-              icon: const Icon(Icons.refresh_rounded),
-            ),
-          ),
-          if (state.services.isEmpty)
-            const EmptyState(
-              icon: Icons.account_tree_outlined,
-              title: 'No GATT services available',
-              message: 'Connect first, then refresh if services are missing.',
-            ),
-          for (final service in state.services)
-            GattServiceCard(
-              service: service,
-              busy: state.busy,
-              onRead: controller.readCharacteristic,
-              onWrite: (characteristic, withResponse) => _promptAndWrite(
-                context,
-                controller,
-                characteristic,
-                withResponse,
-              ),
-              onSubscribe: controller.subscribe,
-            ),
-          if (state.subscribed)
-            OutlinedButton.icon(
-              onPressed: state.busy ? null : controller.unsubscribe,
-              icon: const Icon(Icons.notifications_off_outlined, size: 18),
-              label: const Text('Unsubscribe'),
-            ),
-          if (state.logs.isNotEmpty)
-            SurfacePanel(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  SectionTitle(
-                    'GATT log (${state.logs.length})',
-                    trailing: Row(
-                      mainAxisSize: MainAxisSize.min,
+          Card(
+            child: ExpansionTile(
+              title: const Text('Bluetooth diagnostics'),
+              leading: const Icon(Icons.build_outlined),
+              childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+              children: [
+                SectionTitle(
+                  'Services & characteristics',
+                  trailing: IconButton(
+                    tooltip: 'Refresh GATT',
+                    onPressed: state.busy || !state.connected
+                        ? null
+                        : controller.refreshServices,
+                    icon: const Icon(Icons.refresh_rounded),
+                  ),
+                ),
+                if (state.services.isEmpty)
+                  const EmptyState(
+                    icon: Icons.account_tree_outlined,
+                    title: 'No GATT services available',
+                    message:
+                        'Connect first, then refresh if services are missing.',
+                  ),
+                for (final service in state.services)
+                  GattServiceCard(
+                    service: service,
+                    busy: state.busy,
+                    onRead: controller.readCharacteristic,
+                    onWrite: (characteristic, withResponse) => _promptAndWrite(
+                      context,
+                      controller,
+                      characteristic,
+                      withResponse,
+                    ),
+                    onSubscribe: controller.subscribe,
+                  ),
+                if (state.subscribed) ...[
+                  const SizedBox(height: 8),
+                  OutlinedButton.icon(
+                    onPressed: state.busy ? null : controller.unsubscribe,
+                    icon: const Icon(
+                      Icons.notifications_off_outlined,
+                      size: 18,
+                    ),
+                    label: const Text('Unsubscribe'),
+                  ),
+                ],
+                if (state.logs.isNotEmpty)
+                  SurfacePanel(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
-                        IconButton(
-                          tooltip: 'Copy GATT log',
-                          icon: const Icon(Icons.copy_rounded, size: 18),
-                          onPressed: () async {
-                            final text = state.logs
-                                .map(
-                                  (e) =>
-                                      '[${_formatTime(e.timestamp)}] ${e.directionLabel} '
-                                      '${e.characteristicUuid}: ${e.hex}'
-                                      '${e.text == null ? '' : ' ("${e.text}")'}',
-                                )
-                                .join('\n');
-                            await Clipboard.setData(ClipboardData(text: text));
-                            if (context.mounted) {
-                              AppSnackBar.success(context, 'Copied GATT log');
-                            }
-                          },
+                        SectionTitle(
+                          'GATT log (${state.logs.length})',
+                          trailing: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            spacing: 8,
+                            children: [
+                              IconButton(
+                                tooltip: 'Copy GATT log',
+                                icon: const Icon(Icons.copy_rounded, size: 18),
+                                onPressed: () async {
+                                  final text = state.logs
+                                      .map(
+                                        (e) =>
+                                            '[${_formatTime(e.timestamp)}] ${e.directionLabel} '
+                                            '${e.characteristicUuid}: ${e.hex}'
+                                            '${e.text == null ? '' : ' ("${e.text}")'}',
+                                      )
+                                      .join('\n');
+                                  await Clipboard.setData(
+                                    ClipboardData(text: text),
+                                  );
+                                  if (context.mounted) {
+                                    AppSnackBar.success(
+                                      context,
+                                      'Copied GATT log',
+                                    );
+                                  }
+                                },
+                              ),
+                              IconButton(
+                                tooltip: 'Clear GATT log',
+                                icon: const Icon(
+                                  Icons.delete_outline,
+                                  size: 18,
+                                ),
+                                onPressed: controller.clearLogs,
+                              ),
+                            ],
+                          ),
                         ),
-                        IconButton(
-                          tooltip: 'Clear GATT log',
-                          icon: const Icon(Icons.delete_outline, size: 18),
-                          onPressed: controller.clearLogs,
-                        ),
+                        const SizedBox(height: 8),
+                        for (final entry in state.logs.take(15))
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 8),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  '${_formatTime(entry.timestamp)} • ${entry.directionLabel} • ${entry.characteristicUuid}',
+                                  style: theme.textTheme.labelSmall,
+                                ),
+                                SelectableText(
+                                  entry.text == null
+                                      ? entry.hex
+                                      : '${entry.hex}  ("${entry.text}")',
+                                  style: const TextStyle(
+                                    fontFamily: 'monospace',
+                                    fontSize: 12,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
                       ],
                     ),
                   ),
-                  const SizedBox(height: 8),
-                  for (final entry in state.logs.take(15))
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 8),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            '${_formatTime(entry.timestamp)} • ${entry.directionLabel} • ${entry.characteristicUuid}',
-                            style: theme.textTheme.labelSmall,
-                          ),
-                          SelectableText(
-                            entry.text == null
-                                ? entry.hex
-                                : '${entry.hex}  ("${entry.text}")',
-                            style: const TextStyle(
-                              fontFamily: 'monospace',
-                              fontSize: 12,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                ],
-              ),
-            ),
-          Card(
-            child: ExpansionTile(
-              title: const Text('Advanced'),
-              leading: const Icon(Icons.tune_rounded),
-              childrenPadding: const EdgeInsets.fromLTRB(20, 0, 20, 16),
-              children: [
-                const Align(
-                  alignment: Alignment.centerLeft,
-                  child: SectionTitle('Security'),
-                ),
                 const SizedBox(height: 8),
-                const Text(
-                  'Your phone handles pairing prompts when a device requires protection. Pairing does not verify device identity.',
-                ),
-                const SizedBox(height: 12),
-                if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android)
-                  Align(
-                    alignment: Alignment.centerLeft,
-                    child: OutlinedButton.icon(
-                      onPressed: state.busy || !state.connected
-                          ? null
-                          : controller.createBond,
-                      icon: const Icon(Icons.link_rounded),
-                      label: const Text('Pair device'),
-                    ),
-                  )
-                else
-                  const Text(
-                    'On this platform, pairing starts through protected GATT access.',
-                  ),
-                const Divider(height: 28),
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: OutlinedButton.icon(
-                    onPressed: state.busy || !state.connected
-                        ? null
-                        : controller.checkMtu,
-                    icon: const Icon(Icons.swap_horiz_rounded),
-                    label: const Text('Check MTU'),
-                  ),
+                OutlinedButton.icon(
+                  onPressed: state.busy ? null : controller.checkMtu,
+                  icon: const Icon(Icons.swap_horiz_rounded),
+                  label: const Text('Check MTU'),
                 ),
               ],
             ),
           ),
-          const SectionTitle('Device setup'),
-          SurfacePanel(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
+          Card(
+            child: ExpansionTile(
+              title: const Text('Advanced setup'),
+              leading: const Icon(Icons.tune_rounded),
+              childrenPadding: const EdgeInsets.fromLTRB(20, 0, 20, 16),
               children: [
-                Text(
-                  'Make the connection yours',
-                  style: theme.textTheme.titleMedium,
+                OutlinedButton(
+                  onPressed: state.busy ? null : openManualWifiSetup,
+                  child: const Text('Manual Wi-Fi setup'),
                 ),
                 const SizedBox(height: 8),
-                const Text(
-                  'Configuration and registration require your device’s firmware protocol.',
-                ),
-                const SizedBox(height: 18),
-                FilledButton.tonalIcon(
-                  onPressed: state.busy
-                      ? null
-                      : () => Navigator.of(context).push(
-                          MaterialPageRoute<void>(
-                            builder: (_) => BleWifiProvisionScreen(
-                              deviceId: id,
-                              deviceName: name,
-                              services: state.services,
-                            ),
-                          ),
-                        ),
-                  icon: const Icon(Icons.wifi_tethering_rounded),
-                  label: const Text('Provision Wi-Fi (ESP32 / IoT)'),
-                ),
-                const SizedBox(height: 10),
                 OutlinedButton(
                   onPressed: state.busy
                       ? null
                       : () => _promptAndConfigure(context, ref, controller),
                   child: const Text('Configure device'),
                 ),
-                const SizedBox(height: 10),
-                FilledButton(
+                const SizedBox(height: 8),
+                OutlinedButton(
                   onPressed: state.busy
                       ? null
                       : () => controller.registerDevice(hint: hint),
@@ -431,6 +445,7 @@ class _WriteCharacteristicDialogState
         ),
       ],
     ),
+    actionsOverflowButtonSpacing: 8,
     actions: [
       TextButton(
         onPressed: () => Navigator.pop(context),

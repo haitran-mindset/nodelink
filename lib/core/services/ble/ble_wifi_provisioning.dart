@@ -124,10 +124,11 @@ class BleWifiProvisioningService {
 
   final BleService ble;
 
-  /// Picks the most likely writable characteristic (Nordic UART RX or first writable).
+  /// Prefers a recognized command UUID and can fall back to any writable characteristic.
   static BluetoothCharacteristic? detectCommandCharacteristic(
-    List<BluetoothService> services,
-  ) {
+    List<BluetoothService> services, {
+    bool allowFallback = true,
+  }) {
     final writable = <BluetoothCharacteristic>[];
     for (final s in services) {
       for (final c in s.characteristics) {
@@ -144,7 +145,7 @@ class BleWifiProvisioningService {
         return c;
       }
     }
-    return writable.first;
+    return allowFallback ? writable.first : null;
   }
 
   /// Picks the most likely status/notify characteristic (Nordic UART TX or first notify).

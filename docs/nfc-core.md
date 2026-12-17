@@ -37,8 +37,8 @@ one decoding outcome:
 
 | Status | Meaning |
 | --- | --- |
-| `decoded` | A UTF-8 Text, standard URI, JSON MIME or `text/*` representation was decoded. |
-| `unsupported` | No built-in text decoder applies, including binary records and UTF-16 Text. |
+| `decoded` | A UTF-8 or UTF-16 Text, standard URI, JSON MIME or `text/*` representation was decoded. |
+| `unsupported` | No built-in text decoder applies, including binary records. |
 | `malformed` | A supported representation contains invalid bytes or an invalid prefix/header. |
 | `skipped` | Payload exceeds the 4096-byte preview limit; original bytes are retained. |
 
@@ -74,7 +74,9 @@ records before waiting for tag discovery, rejects an empty message, checks the
 native writable flag and encoded message capacity, then writes the whole message.
 Writing replaces the NDEF message; it does not append. It never formats a tag,
 rewrites UID, or writes Classic blocks. `written` confirms the native write call
-completed; it is not read-back verification.
+completed. Set `verifyAfterWrite: true` to compare the bytes read back from the
+tag. The result reports `verified` separately and includes a notice when the
+read-back fails or differs.
 
 ## Read Classic memory using a known key
 

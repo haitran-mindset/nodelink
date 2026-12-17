@@ -13,6 +13,7 @@ class MockNfcService extends NfcService {
 
   int calls = 0;
   NdefMessage? lastWrite;
+  bool? lastVerifyAfterWrite;
 
   @override
   Future<NfcSessionResult> session({
@@ -23,6 +24,7 @@ class MockNfcService extends NfcService {
   }) {
     calls++;
     lastWrite = write;
+    lastVerifyAfterWrite = verifyAfterWrite;
     return pending.future;
   }
 }
@@ -41,6 +43,7 @@ void main() {
       expect(container.read(nfcSessionProvider).isLoading, isTrue);
       await controller.scan();
       expect(service.calls, 1);
+      expect(service.lastVerifyAfterWrite, isFalse);
       service.pending.complete(
         NfcSessionResult(
           tag: const NfcTagInfo(
@@ -157,6 +160,7 @@ void main() {
       final pending = container
           .read(nfcSessionProvider.notifier)
           .scan(write: payload);
+      expect(service.lastVerifyAfterWrite, isTrue);
       final record = service.lastWrite!.records.single;
       expect(record.typeNameFormat, TypeNameFormat.media);
       expect(ascii.decode(record.type), 'application/json');

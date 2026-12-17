@@ -89,42 +89,19 @@ class _ScanScreenState extends ConsumerState<ScanScreen> {
       children: [
         SurfacePanel(
           child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Expanded(
-                    child: Text(
-                      'Bluetooth scan',
-                      style: theme.textTheme.titleMedium,
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  Flexible(
-                    child: Align(
-                      alignment: Alignment.centerRight,
-                      child: StatusPill(
-                        label: state.scanning ? 'Scanning' : 'Standby',
-                        positive: state.scanning,
-                      ),
-                    ),
-                  ),
-                ],
+              Center(
+                child: ConnectionVisual(active: state.scanning, size: 100),
               ),
-              const SizedBox(height: 12),
-              ConnectionVisual(active: state.scanning),
               const SizedBox(height: 12),
               Text(
-                state.scanning ? 'Looking around…' : 'Find what’s nearby',
-                style: theme.textTheme.titleLarge,
+                state.scanning
+                    ? 'Looking for nearby devices…'
+                    : 'Keep your device nearby and ready to connect.',
                 textAlign: TextAlign.center,
               ),
-              const SizedBox(height: 8),
-              const Text(
-                'Keep your device close and make sure it is discoverable.',
-                textAlign: TextAlign.center,
-              ),
-              const SizedBox(height: 22),
+              const SizedBox(height: 12),
               SizedBox(
                 width: double.infinity,
                 child: FilledButton.icon(
@@ -135,7 +112,8 @@ class _ScanScreenState extends ConsumerState<ScanScreen> {
                   label: Text(
                     state.scanning
                         ? 'Cancel scan'
-                        : 'Scan for ${bleScanDuration.inSeconds} seconds',
+                        : '${state.error == null ? 'Scan' : 'Retry scan'} · '
+                              '${bleScanDuration.inSeconds} sec',
                   ),
                 ),
               ),
@@ -149,7 +127,6 @@ class _ScanScreenState extends ConsumerState<ScanScreen> {
             collapsedShape: const Border(),
             leading: const Icon(Icons.filter_list_rounded),
             title: const Text('Scan filters'),
-            subtitle: const Text('Applied when starting a new scan'),
             childrenPadding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
             children: [
               TextField(
@@ -199,33 +176,51 @@ class _ScanScreenState extends ConsumerState<ScanScreen> {
             style: theme.textTheme.bodySmall,
           ),
         ),
-        TextField(
-          controller: _search,
-          onChanged: (_) => setState(() {}),
-          autocorrect: false,
-          decoration: InputDecoration(
-            labelText: 'Search scanned devices',
-            hintText: 'Name or device ID',
-            helperText: 'Search results instantly, during or after a scan.',
-            helperMaxLines: 2,
-            prefixIcon: const Icon(Icons.search_rounded),
-            suffixIcon: _search.text.isEmpty
-                ? null
-                : IconButton(
-                    tooltip: 'Clear device search',
-                    onPressed: _clearSearch,
-                    icon: const Icon(Icons.close_rounded),
-                  ),
+        if (state.devices.isNotEmpty)
+          TextField(
+            controller: _search,
+            onChanged: (_) => setState(() {}),
+            autocorrect: false,
+            decoration: InputDecoration(
+              labelText: 'Search scanned devices',
+              hintText: 'Name or device ID',
+              prefixIcon: const Icon(Icons.search_rounded),
+              suffixIcon: _search.text.isEmpty
+                  ? null
+                  : IconButton(
+                      tooltip: 'Clear device search',
+                      onPressed: _clearSearch,
+                      icon: const Icon(Icons.close_rounded),
+                    ),
+            ),
           ),
-        ),
-        Align(
-          alignment: Alignment.centerLeft,
-          child: FilterChip(
-            label: const Text('Hide unnamed'),
-            selected: _hideUnnamed,
-            onSelected: (v) => setState(() => _hideUnnamed = v),
+        if (state.devices.isNotEmpty)
+          Material(
+            color: _hideUnnamed
+                ? theme.colorScheme.primaryContainer
+                : theme.colorScheme.surfaceContainerLow,
+            borderRadius: BorderRadius.circular(14),
+            clipBehavior: Clip.antiAlias,
+            child: SwitchListTile(
+              contentPadding: const EdgeInsets.symmetric(horizontal: 16),
+              secondary: Icon(
+                Icons.visibility_off_outlined,
+                color: _hideUnnamed
+                    ? theme.colorScheme.onPrimaryContainer
+                    : theme.colorScheme.onSurfaceVariant,
+              ),
+              title: Text(
+                'Hide unnamed',
+                style: theme.textTheme.titleSmall?.copyWith(
+                  color: _hideUnnamed
+                      ? theme.colorScheme.onPrimaryContainer
+                      : theme.colorScheme.onSurface,
+                ),
+              ),
+              value: _hideUnnamed,
+              onChanged: (value) => setState(() => _hideUnnamed = value),
+            ),
           ),
-        ),
         if (state.devices.isEmpty)
           EmptyState(
             icon: Icons.bluetooth_searching_rounded,
@@ -267,28 +262,20 @@ class _ScanScreenState extends ConsumerState<ScanScreen> {
                 device.name.isEmpty ? 'Unnamed device' : device.name,
                 style: theme.textTheme.titleMedium,
               ),
-              subtitle: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const SizedBox(height: 4),
-                  Text(
-                    device.id,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.bodySmall,
-                  ),
-                  const SizedBox(height: 8),
-                  StatusPill(
-                    label:
-                        '${device.rssi} dBm • ${device.rssi > -65
-                            ? 'Strong'
-                            : device.rssi > -80
-                            ? 'Medium'
-                            : 'Weak'}',
+              subtitle: Align(
+                alignment: Alignment.centerLeft,
+                child: Tooltip(
+                  message: '${device.rssi} dBm',
+                  child: StatusPill(
+                    label: device.rssi > -65
+                        ? 'Strong signal'
+                        : device.rssi > -80
+                        ? 'Medium signal'
+                        : 'Weak signal',
                     icon: Icons.network_cell_rounded,
                     positive: device.rssi > -65,
                   ),
-                ],
+                ),
               ),
               trailing: const Icon(Icons.chevron_right_rounded),
               onTap: () => _selectDevice(device),

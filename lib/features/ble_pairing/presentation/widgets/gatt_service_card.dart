@@ -76,8 +76,8 @@ class GattServiceCard extends StatelessWidget {
             Align(
               alignment: Alignment.centerLeft,
               child: Wrap(
-                spacing: 6,
-                runSpacing: 6,
+                spacing: 8,
+                runSpacing: 8,
                 children: [
                   if (characteristic.properties.read)
                     TextButton.icon(

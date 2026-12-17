@@ -82,12 +82,34 @@ void main() {
         expect(result.payload, raw.payload);
         expect(result.decodingIssue, isNotEmpty);
       }
-      expect(
-        NdefCodec.inspect(record('T', [128])).decodingStatus,
-        NfcRecordDecodingStatus.unsupported,
-      );
     },
   );
+
+  test('UTF-16 Text supports both BOMs and defaults to big-endian', () {
+    for (final bytes in [
+      [0xfe, 0xff, 0x00, 0x41, 0xd8, 0x3d, 0xde, 0x00],
+      [0xff, 0xfe, 0x41, 0x00, 0x3d, 0xd8, 0x00, 0xde],
+      [0x00, 0x41, 0xd8, 0x3d, 0xde, 0x00],
+    ]) {
+      final result = NdefCodec.inspect(record('T', [0x82, 101, 110, ...bytes]));
+      expect(result.decodingStatus, NfcRecordDecodingStatus.decoded);
+      expect(result.text, 'A😀');
+    }
+  });
+
+  test('Invalid UTF-16 Text retains its bytes', () {
+    for (final bytes in [
+      [0x00],
+      [0xd8, 0x00],
+      [0xdc, 0x00],
+      [0xd8, 0x00, 0x00, 0x41],
+    ]) {
+      final payload = [0x82, 101, 110, ...bytes];
+      final result = NdefCodec.inspect(record('T', payload));
+      expect(result.decodingStatus, NfcRecordDecodingStatus.malformed);
+      expect(result.payload, payload);
+    }
+  });
 
   test('Preview limit never discards oversized raw records', () {
     final result = NdefCodec.inspect(record('T', List.filled(4097, 0)));

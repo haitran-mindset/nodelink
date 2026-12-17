@@ -159,15 +159,69 @@ class _NfcCuidScreenState extends ConsumerState<NfcCuidScreen> {
           'Block 0 must contain exactly 16 HEX bytes.',
         );
       }
-      final keys = MifareReadRequest.fromHex(_key.text, keyType: _keyType);
       setState(() {
         _running = true;
         _reading = false;
         _failed = false;
         _success = false;
-        _message = 'Hold the target CUID card against your phone until verification finishes.';
+        _message = 'Remove the source card, then tap the target card to check its UID.';
       });
-      await _nfc.writeCuidBlock0(bytes, keys: keys);
+      final target = await _nfc.identifyCuidTarget();
+      if (!mounted) return;
+      final targetUid = target.tag.uid!;
+      final sourceUid = _loadedUid;
+      if (sourceUid != null &&
+          sourceUid.replaceAll(RegExp(r'[:\s-]'), '').toUpperCase() ==
+              targetUid.replaceAll(RegExp(r'[:\s-]'), '').toUpperCase()) {
+        throw const NfcReadException(
+          'The target UID matches the source UID. Remove the source card and try again.',
+        );
+      }
+
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Confirm target card'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('Source UID: ${sourceUid ?? 'Unknown'}'),
+                Text('Target UID before writing: $targetUid'),
+                const SizedBox(height: 12),
+                const Text('Block 0 to write'),
+                SelectableText(NfcDataTools.display(bytes, NfcByteFormat.hex)),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Confirm write'),
+            ),
+          ],
+        ),
+      );
+      if (!mounted) return;
+      if (confirmed != true) {
+        setState(() => _message = null);
+        return;
+      }
+
+      final keys = MifareReadRequest.fromHex(_key.text, keyType: _keyType);
+      setState(() {
+        _message = 'Tap the confirmed target card again and hold it until verification finishes.';
+      });
+      await _nfc.writeCuidBlock0(
+        bytes,
+        keys: keys,
+        expectedTargetUid: targetUid,
+      );
       if (mounted) {
         setState(() {
           _success = true;
@@ -210,10 +264,10 @@ class _NfcCuidScreenState extends ConsumerState<NfcCuidScreen> {
 
   @override
   Widget build(BuildContext context) => PageFrame(
-    title: 'Change CUID UID',
+    title: 'Change card ID',
     children: [
       const Text(
-        'Read a card, edit its UID, then hold the target CUID card against your phone to write.',
+        'Read the source card as a template. Enter a new card ID, then confirm the compatible CUID card you want to write to.',
       ),
       SurfacePanel(
         child: Column(
@@ -384,7 +438,7 @@ class _NfcCuidScreenState extends ConsumerState<NfcCuidScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              const SectionTitle('3. Write CUID card'),
+              const SectionTitle('3. Confirm and write target'),
               const SizedBox(height: 12),
               if (_supportsUidEdit && !_advanced)
                 DetailRow(
@@ -400,8 +454,8 @@ class _NfcCuidScreenState extends ConsumerState<NfcCuidScreen> {
                 icon: const Icon(Icons.contactless_outlined),
                 label: Text(
                   _running && !_reading
-                      ? 'Writing and verifying…'
-                      : 'Write and verify card',
+                      ? 'Target card session…'
+                      : 'Scan target card',
                 ),
               ),
               if (!_reading) _sessionFeedback(),
