@@ -12,9 +12,11 @@ import 'package:nfc_manager_ndef/nfc_manager_ndef.dart';
 import 'package:nodelink/app/providers.dart';
 import 'package:nodelink/core/services/nfc/nfc.dart';
 import 'package:nodelink/core/services/nfc/nfc_tag_inspector.dart';
+import 'package:nodelink/features/nfc_scanning/application/nfc_history_provider.dart';
 import 'package:nodelink/features/nfc_scanning/data/nfc_history_repository.dart';
 import 'package:nodelink/features/nfc_scanning/presentation/nfc_clone_screen.dart';
 import 'package:nodelink/features/nfc_scanning/presentation/nfc_cuid_screen.dart';
+import 'package:nodelink/features/nfc_scanning/presentation/nfc_screen.dart';
 
 import 'support/mock_nfc_manager.dart';
 
@@ -1530,6 +1532,94 @@ void main() {
             ndefTag.message?.records.single.typeNameFormat,
             TypeNameFormat.empty,
           );
+        },
+      );
+
+      testWidgets(
+        'NfcScreen shows Saved in history badge on matching UID and opens Clone tag in 1 tap',
+        (tester) async {
+          final tempDir = Directory.systemTemp.createTempSync(
+            'nodelink_nfc_match_',
+          );
+          final repo = NfcHistoryRepository(directory: () async => tempDir);
+          addTearDown(() {
+            if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
+          });
+
+          final savedScan = NfcSessionResult(
+            tag: const NfcTagInfo(
+              type: 'MIFARE Ultralight',
+              uid: '04:77:88:99',
+              technologies: ['NfcA', 'Ndef'],
+              ndefAvailable: true,
+              ndefWritable: true,
+              ndefCapacity: 504,
+            ),
+            records: [NdefCodec.inspect(NdefRecordFactory.text('Anh Minh'))],
+          );
+          await tester.runAsync(() async {
+            await repo.add(
+              savedScan,
+              name: 'VIP Lobby',
+              origin: NfcHistoryOrigin.scan,
+              category: NfcCardCategory.businessCard,
+              customerName: 'Anh Minh',
+              customerPhone: '0909888777',
+            );
+          });
+
+          final manager = MockNfcAdapter();
+          final ndef = _FakeNdef()
+            ..message = NdefMessage(
+              records: [NdefRecordFactory.text('Anh Minh')],
+            );
+          final service = NfcService(
+            manager: manager,
+            inspectTag: (_) => NfcTagSnapshot(
+              info: savedScan.tag,
+              ndef: ndef,
+            ),
+          );
+
+          await tester.pumpWidget(
+            ProviderScope(
+              overrides: [
+                nfcProvider.overrideWithValue(service),
+                nfcHistoryRepositoryProvider.overrideWithValue(repo),
+              ],
+              child: const MaterialApp(home: NfcScreen()),
+            ),
+          );
+          await tester.pumpAndSettle();
+
+          await tester.tap(find.text('Read NFC • 30 seconds'));
+          await tester.pump();
+          await tester.pump();
+          manager.discovered!(const NfcTag(data: {}));
+          for (var attempt = 0; attempt < 30; attempt++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 5)),
+            );
+            await tester.pumpAndSettle();
+            if (find.text('Saved in history').evaluate().isNotEmpty) break;
+          }
+
+          expect(find.text('Saved in history'), findsOneWidget);
+          expect(find.textContaining('VIP Lobby'), findsOneWidget);
+          expect(find.textContaining('0909888777'), findsOneWidget);
+
+          await tester.scrollUntilVisible(
+            find.text('Clone tag'),
+            180,
+            scrollable: find.byType(Scrollable).first,
+          );
+          expect(find.text('Save to history'), findsOneWidget);
+          expect(find.text('Clone tag'), findsOneWidget);
+          await tester.tap(find.text('Clone tag'));
+          await tester.pumpAndSettle();
+          expect(find.text('Clone & Batch Copy'), findsOneWidget);
+
+          await tester.runAsync(() => repo.close());
         },
       );
     },

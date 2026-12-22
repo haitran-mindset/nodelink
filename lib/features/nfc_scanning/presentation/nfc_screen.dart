@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
@@ -45,6 +46,8 @@ class _NfcScreenState extends ConsumerState<NfcScreen> {
   final _key = TextEditingController();
   MifareKeyProfile? _selectedKeyProfile;
   String? _keyError;
+  NfcHistoryEntry? _matchedHistory;
+  String? _lastCheckedUid;
 
   @override
   void initState() {
@@ -78,7 +81,11 @@ class _NfcScreenState extends ConsumerState<NfcScreen> {
       _readOptions.expand();
       return;
     }
-    setState(() => _keyError = null);
+    setState(() {
+      _keyError = null;
+      _matchedHistory = null;
+      _lastCheckedUid = null;
+    });
     FocusScope.of(context).unfocus();
     try {
       await ref
@@ -87,6 +94,17 @@ class _NfcScreenState extends ConsumerState<NfcScreen> {
             message: message,
             mifare: request,
           );
+      if (mounted) {
+        final next = ref.read(nfcSessionProvider);
+        if (next.hasError) {
+          unawaited(HapticFeedback.heavyImpact());
+        } else if (next.asData?.value case final scanned?) {
+          unawaited(HapticFeedback.mediumImpact());
+          if (!scanned.scan.written) {
+            unawaited(_lookupHistoryMatch(scanned.scan));
+          }
+        }
+      }
     } finally {
       request?.clear();
       if (mounted) {
@@ -124,6 +142,26 @@ class _NfcScreenState extends ConsumerState<NfcScreen> {
     });
   }
 
+  Future<void> _lookupHistoryMatch(NfcSessionResult scan) async {
+    final uid = (scan.tag.uid ?? '').trim().toUpperCase();
+    if (uid.isEmpty) {
+      if (mounted && _matchedHistory != null) {
+        setState(() => _matchedHistory = null);
+      }
+      return;
+    }
+    _lastCheckedUid = uid;
+    try {
+      final matches = await ref
+          .read(nfcHistoryRepositoryProvider)
+          .findByUid(uid);
+      if (!mounted || _lastCheckedUid != uid) return;
+      setState(() => _matchedHistory = matches.isEmpty ? null : matches.first);
+    } catch (_) {
+      // History DB may be unavailable in isolated widget tests.
+    }
+  }
+
   Future<void> _saveCurrentScan(NfcSessionResult scan) async {
     if (_savingHistory) return;
     setState(() => _savingHistory = true);
@@ -138,6 +176,7 @@ class _NfcScreenState extends ConsumerState<NfcScreen> {
       );
       if (mounted && saved) {
         AppSnackBar.success(context, 'Saved card to history.');
+        unawaited(_lookupHistoryMatch(scan));
       }
     } catch (error) {
       if (mounted) {
@@ -391,6 +430,21 @@ class _NfcScreenState extends ConsumerState<NfcScreen> {
           ),
         if (result != null) ...[
           const SectionTitle('Tag result'),
+          if (_matchedHistory != null && !result.scan.written)
+            InfoNotice(
+              isSuccess: true,
+              title: 'Saved in history',
+              message: [
+                _matchedHistory!.name,
+                if (_matchedHistory!.customerName.isNotEmpty)
+                  _matchedHistory!.customerName,
+                if (_matchedHistory!.customerPhone.isNotEmpty)
+                  _matchedHistory!.customerPhone,
+                _matchedHistory!.category.label,
+                if (_matchedHistory!.copiesMade > 0)
+                  '${_matchedHistory!.copiesMade} copies',
+              ].join(' • '),
+            ),
           NfcResultCard(
             result: result,
             onFindDevice: identity == null || busy
@@ -404,12 +458,46 @@ class _NfcScreenState extends ConsumerState<NfcScreen> {
                   ),
           ),
           if (!result.scan.written)
-            FilledButton.tonalIcon(
-              onPressed: busy || _savingHistory
-                  ? null
-                  : () => _saveCurrentScan(result.scan),
-              icon: const Icon(Icons.bookmark_add_outlined),
-              label: Text(_savingHistory ? 'Saving…' : 'Save to history'),
+            Row(
+              children: [
+                Expanded(
+                  child: FilledButton.tonalIcon(
+                    onPressed: busy || _savingHistory
+                        ? null
+                        : () => _saveCurrentScan(result.scan),
+                    icon: const Icon(Icons.bookmark_add_outlined),
+                    label: Text(
+                      _savingHistory ? 'Saving…' : 'Save to history',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: FilledButton.icon(
+                    onPressed: busy
+                        ? null
+                        : () => Navigator.of(context).push(
+                            MaterialPageRoute<void>(
+                              builder: (_) => NfcCloneScreen(
+                                sourceScan: result.scan,
+                                sourceLabel:
+                                    _matchedHistory?.name ??
+                                    result.scan.tag.type,
+                                historyEntryId: _matchedHistory?.id,
+                              ),
+                            ),
+                          ),
+                    icon: const Icon(Icons.copy_all_rounded),
+                    label: const Text(
+                      'Clone tag',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                ),
+              ],
             ),
         ],
         if (!_writing &&
